@@ -1072,11 +1072,14 @@ export class EnvGraph {
    * form of a composite - so an array(number) with no redactable leaves still has its
    * joined "3000,3001" in the map. Values below MIN_SENSITIVE_VALUE_LENGTH are skipped.
    */
-  private collectRedactableSensitiveStrings(): Array<{ key: string, str: string }> {
+  private collectRedactableSensitiveStrings(
+    opts?: { knownSensitiveOnly?: boolean },
+  ): Array<{ key: string, str: string }> {
     const sensitiveStrings: Array<{ key: string, str: string }> = [];
     for (const itemKey in this.configSchema) {
       const item = this.configSchema[itemKey];
-      if (!item.isSensitive) continue;
+      // an unknown sensitivity (shape mode) is true only to be safe, so it does not make another value leak
+      if (!item.isSensitive || (opts?.knownSensitiveOnly && item.isSensitiveUnknownInShapeLoad)) continue;
       const candidates = collectLeaves(item.resolvedValue).redactable;
       if (typeof item.resolvedValue === 'object' && item.resolvedValue !== null && item.resolvedEnvStringValue) {
         candidates.push(item.resolvedEnvStringValue);
@@ -1144,7 +1147,7 @@ export class EnvGraph {
    * their own.
    */
   private checkForSensitiveValuesInsideNonSensitiveOnes() {
-    const sensitiveStrings = this.collectRedactableSensitiveStrings();
+    const sensitiveStrings = this.collectRedactableSensitiveStrings({ knownSensitiveOnly: true });
     if (!sensitiveStrings.length) return;
 
     for (const itemKey in this.configSchema) {
