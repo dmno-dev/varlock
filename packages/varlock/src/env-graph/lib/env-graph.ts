@@ -1079,7 +1079,7 @@ export class EnvGraph {
     for (const itemKey in this.configSchema) {
       const item = this.configSchema[itemKey];
       // an unknown sensitivity (shape mode) is true only to be safe, so it does not make another value leak
-      if (!item.isSensitive || (opts?.knownSensitiveOnly && item.isSensitiveUnknownInShapeLoad)) continue;
+      if (opts?.knownSensitiveOnly ? !item.isKnownSensitive : !item.isSensitive) continue;
       const candidates = collectLeaves(item.resolvedValue).redactable;
       if (typeof item.resolvedValue === 'object' && item.resolvedValue !== null && item.resolvedEnvStringValue) {
         candidates.push(item.resolvedEnvStringValue);
