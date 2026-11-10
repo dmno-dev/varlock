@@ -51,15 +51,27 @@ function cliOnlyResolvers(g: ShapeGraph) {
   ];
 }
 
-export function makeShapeGraph(): ShapeGraph {
-  const g = new EnvGraph({ mode: 'shape' });
+export type ShapeLoadOptions = {
+  /**
+   * `false` (the default here) never runs plugin code: a plugin is read from the manifest it ships, and one
+   * without a manifest is not loaded, so its types are unknown. A type checker runs on whatever folder is open.
+   */
+  runPluginCode?: boolean,
+};
+
+export function makeShapeGraph(opts: ShapeLoadOptions = {}): ShapeGraph {
+  const g = new EnvGraph({ mode: 'shape', runPluginCode: opts.runPluginCode ?? false });
   for (const C of cliOnlyResolvers(g)) g.registerResolver(C as any);
   return g;
 }
 
-export async function loadShapeGraph(fileName: string, content: string): Promise<ShapeLoadResult> {
+export async function loadShapeGraph(
+  fileName: string,
+  content: string,
+  opts: ShapeLoadOptions = {},
+): Promise<ShapeLoadResult> {
   return loadRepaired(content, async (repaired) => {
-    const graph = makeShapeGraph();
+    const graph = makeShapeGraph(opts);
     graph.basePath = path.dirname(fileName);
     const source = new DotEnvFileDataSource(fileName, { overrideContents: overrideText(repaired.text) });
     let loadError: unknown;
