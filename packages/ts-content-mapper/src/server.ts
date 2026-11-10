@@ -30,8 +30,8 @@ v8.setFlagsFromString('--enable-experimental-regexp-engine-on-excessive-backtrac
 
 type ExposeEnv = 'global' | 'local';
 type ImportMode = 'keys' | 'module';
-type MapperOptions = { exposeEnv?: ExposeEnv, importMode?: ImportMode };
-type Project = { exposeEnv: ExposeEnv, importMode: ImportMode };
+type MapperOptions = { exposeEnv?: ExposeEnv, importMode?: ImportMode, runPluginCode?: boolean };
+type Project = { exposeEnv: ExposeEnv, importMode: ImportMode, runPluginCode: boolean };
 
 const KEY_F = F.Hover | F.Definition | F.TypeDefinition | F.References | F.DocumentHighlights | F.Rename | F.Completion;
 const ALIAS_F = F.Hover | F.Definition | F.TypeDefinition | F.References | F.DocumentHighlights;
@@ -117,7 +117,7 @@ export async function transform(
   const t0 = performance.now();
   const {
     graph, source, repaired, parseOk, loadError, skippedResolvers,
-  } = await loadShapeGraph(fileName, content);
+  } = await loadShapeGraph(fileName, content, { runPluginCode: ctx.project.runPluginCode });
   const diagnostics = !parseOk || loadError ? parseDiagnostics(content, source, loadError) : [];
 
   // canonical: varlock's generator output, keys verbatim-mapped
@@ -201,7 +201,9 @@ runContentMapper<MapperOptions, Project>({
     const exposeEnv = params.options?.exposeEnv ?? 'global';
     // 'module' (import type of the imported schema) is only sound for exposeEnv=local, see lower.ts
     const importMode = params.options?.importMode ?? (exposeEnv === 'local' ? 'module' : 'keys');
-    return { project: { exposeEnv, importMode } };
+    // off unless asked for: a type checker runs on whatever folder is open (see shape.ts)
+    const runPluginCode = params.options?.runPluginCode === true;
+    return { project: { exposeEnv, importMode, runPluginCode } };
   },
   transform,
 });
