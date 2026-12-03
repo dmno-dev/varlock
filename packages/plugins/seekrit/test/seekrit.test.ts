@@ -14,7 +14,7 @@ const initLine = '# @initSeekrit(token=$SEEKRIT_TOKEN, apiUrl="https://seekrit.e
 const tokenSchema = '# ---\n# @type=seekritServiceToken @required @proxy=omit\nSEEKRIT_TOKEN=';
 
 test('shares a locally decrypted environment across inferred names, aliases, and bulk selection', async () => {
-  /* eslint-disable no-template-curly-in-string -- These references are expanded by Seekrit after decryption. */
+  /* eslint-disable no-template-curly-in-string -- These references are expanded by seekrit after decryption. */
   const regionReference = 'region=${REGION}';
   const loginReference = 'reference=${LOGIN_FILE}';
   /* eslint-enable no-template-curly-in-string */

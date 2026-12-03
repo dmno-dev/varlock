@@ -362,7 +362,7 @@ export const WORKS_WITH_TILES: Array<WorksWithTile> = [
   },
   {
     id: 'seekrit',
-    title: 'Seekrit',
+    title: 'seekrit',
     icon: 'seekrit-logo',
     href: '/plugins/seekrit/',
     category: 'secrets',

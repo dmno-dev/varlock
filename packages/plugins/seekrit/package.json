@@ -1,6 +1,6 @@
 {
   "name": "@varlock/seekrit-plugin",
-  "description": "Load and decrypt a Seekrit environment in Varlock",
+  "description": "Load and decrypt a seekrit environment in Varlock",
   "version": "0.0.0",
   "type": "module",
   "homepage": "https://varlock.dev/plugins/seekrit/",

@@ -221,7 +221,7 @@ export const sidebar: StarlightUserConfig['sidebar'] = [
               { label: 'Infisical', slug: 'plugins/infisical' },
               { label: 'HashiCorp Vault', slug: 'plugins/hashicorp-vault' },
               { label: 'Akeyless', slug: 'plugins/akeyless' },
-              { label: 'Seekrit', slug: 'plugins/seekrit' },
+              { label: 'seekrit', slug: 'plugins/seekrit' },
             ],
           },
           {

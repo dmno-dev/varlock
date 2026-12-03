@@ -1,6 +1,6 @@
 ---
-title: Seekrit Plugin
-description: Load secrets from a Seekrit application environment in Varlock. Set up a service token, map individual names, or load schema keys together.
+title: seekrit Plugin
+description: Load secrets from a seekrit application environment in Varlock. Set up a service token, map individual names, or load schema keys together.
 ---
 
 import Badge from '@/components/Badge.astro';
@@ -9,30 +9,30 @@ import Badge from '@/components/Badge.astro';
   <Badge npmPackage="@varlock/seekrit-plugin" />
 </div>
 
-Use `DATABASE_URL=seekrit()` to read `DATABASE_URL` from [Seekrit](https://seekrit.dev/). The service token selects the application environment, so the same `.env.schema` can load development secrets on a laptop and production secrets in a deployment.
+Use `DATABASE_URL=seekrit()` to read `DATABASE_URL` from [seekrit](https://seekrit.dev/). The service token selects the application environment, so the same `.env.schema` can load development secrets on a laptop and production secrets in a deployment.
 
 ## Installation and setup
 
 ### Prepare an application environment
 
-Choose the application and environment that will supply your schema. The examples use `storefront/development` with two secrets, `DATABASE_URL` and `STRIPE_SECRET_KEY`. Add them in the Seekrit dashboard or use `seekrit secrets set` from an authenticated CLI. If their values are already in local files, read them through standard input.
+Choose the application and environment that will supply your schema. The examples use `storefront/development` with two secrets, `DATABASE_URL` and `STRIPE_SECRET_KEY`. Add them in the seekrit dashboard or use `seekrit secrets set` from an authenticated CLI. If their values are already in local files, read them through standard input.
 
 ```sh
 seekrit secrets set DATABASE_URL --app storefront --env development < database-url.txt
 seekrit secrets set STRIPE_SECRET_KEY --app storefront --env development < stripe-test-key.txt
 ```
 
-An existing secret in a group composed into `storefront/development` is also available to the plugin. See the [Seekrit quickstart](https://seekrit.dev/docs/quickstart) to create your first application.
+An existing secret in a group composed into `storefront/development` is also available to the plugin. See the [seekrit quickstart](https://seekrit.dev/docs/quickstart) to create your first application.
 
 ### Create a service token
 
-In the Seekrit dashboard, open **Organization → Service tokens → Mint token**. Choose the application and environment your process will use. You can also mint a token with an authenticated Seekrit CLI. This example binds it to the `storefront` application's `development` environment.
+In the seekrit dashboard, open **Organization → Service tokens → Mint token**. Choose the application and environment your process will use. You can also mint a token with an authenticated seekrit CLI. This example binds it to the `storefront` application's `development` environment.
 
 ```sh
 seekrit token create --name varlock-local --app storefront --env development
 ```
 
-Creation grants the token access to the application environment and its composed group environments by default. Copy the **full v2 token** when Seekrit displays it. It includes an authentication credential and a private decryption key. The SDK sends the authentication credential to Seekrit and decrypts the response locally. See [Seekrit service tokens](https://seekrit.dev/docs/guides/service-tokens).
+Creation grants the token access to the application environment and its composed group environments by default. Copy the **full v2 token** when seekrit displays it. It includes an authentication credential and a private decryption key. The SDK sends the authentication credential to seekrit and decrypts the response locally. See [seekrit service tokens](https://seekrit.dev/docs/guides/service-tokens).
 
 ### Install the plugin
 
@@ -42,11 +42,11 @@ In a JavaScript or TypeScript project, install both packages and commit the depe
 npm install varlock @varlock/seekrit-plugin
 ```
 
-Use `@plugin(@varlock/seekrit-plugin)` to load the installed package. With the standalone Varlock CLI in a project without a `package.json`, include a fixed published version in the declaration, for example `@plugin(@varlock/seekrit-plugin@0.1.0)`. Varlock downloads the package from npm. The plugin includes the Seekrit SDK, so the Seekrit CLI is only needed if you choose it to manage tokens. See [plugin installation](/guides/plugins/#installation).
+Use `@plugin(@varlock/seekrit-plugin)` to load the installed package. With the standalone Varlock CLI in a project without a `package.json`, include a fixed published version in the declaration, for example `@plugin(@varlock/seekrit-plugin@0.1.0)`. Varlock downloads the package from npm. The plugin includes the seekrit SDK, so the seekrit CLI is only needed if you choose it to manage tokens. See [plugin installation](/guides/plugins/#installation).
 
 ### Run an application locally
 
-Declare the two secrets in your schema. The application can keep the name `PAYMENTS_KEY` even though the key is stored as `STRIPE_SECRET_KEY` in Seekrit.
+Declare the two secrets in your schema. The application can keep the name `PAYMENTS_KEY` even though the key is stored as `STRIPE_SECRET_KEY` in seekrit.
 
 ```env-spec title=".env.schema"
 # @plugin(@varlock/seekrit-plugin)
@@ -89,11 +89,11 @@ Store that token as `SEEKRIT_TOKEN` in the CI secret store. In GitHub Actions, a
   run: npx varlock run -- npm test
 ```
 
-Each deployment can have its own token and grants. Changing `NODE_ENV` alone leaves the Seekrit environment selected by the token in effect.
+Each deployment can have its own token and grants. Changing `NODE_ENV` alone leaves the seekrit environment selected by the token in effect.
 
 ### Connect to a self-hosted API
 
-Set `apiUrl` when the token belongs to your own Seekrit instance. Use the API base URL, such as `https://seekrit.example.com`. The SDK adds `/v1/resolve` when it fetches the environment.
+Set `apiUrl` when the token belongs to your own seekrit instance. Use the API base URL, such as `https://seekrit.example.com`. The SDK adds `/v1/resolve` when it fetches the environment.
 
 ```env-spec title=".env.schema"
 # @plugin(@varlock/seekrit-plugin)
@@ -116,16 +116,16 @@ DATABASE_URL=seekrit()
 `seekrit()` looks up the enclosing schema key. An explicit name lets the application keep its own naming convention. Both forms mark the result sensitive and fail resolution if the requested name is missing.
 
 ```env-spec
-# Reads DATABASE_URL from Seekrit
+# Reads DATABASE_URL from seekrit
 DATABASE_URL=seekrit()
 
-# Makes Seekrit's STRIPE_SECRET_KEY available to the app as PAYMENTS_KEY
+# Makes seekrit's STRIPE_SECRET_KEY available to the app as PAYMENTS_KEY
 PAYMENTS_KEY=seekrit("STRIPE_SECRET_KEY")
 ```
 
 ### Load several keys, including optional ones
 
-Use `@setValuesBulk(seekritBulk())` when your app and Seekrit already share names. Varlock fills matching schema keys and skips undeclared names by default. Add `pick` to narrow the selection. Mark each sensitive destination with `@sensitive`, especially in a schema with `@defaultSensitive=false`.
+Use `@setValuesBulk(seekritBulk())` when your app and seekrit already share names. Varlock fills matching schema keys and skips undeclared names by default. Add `pick` to narrow the selection. Mark each sensitive destination with `@sensitive`, especially in a schema with `@defaultSensitive=false`.
 
 ```env-spec title=".env.schema"
 # @plugin(@varlock/seekrit-plugin)
@@ -146,13 +146,13 @@ STRIPE_SECRET_KEY=
 SENTRY_DSN=
 ```
 
-Here `SENTRY_DSN` can be absent in development. A missing `DATABASE_URL` still fails validation. `pick` selects what Varlock imports after fetching and decrypting the token's environment. To limit what the token can decrypt, change its scope or grants in Seekrit. See [`@setValuesBulk()`](/reference/root-decorators/#setvaluesbulk).
+Here `SENTRY_DSN` can be absent in development. A missing `DATABASE_URL` still fails validation. `pick` selects what Varlock imports after fetching and decrypting the token's environment. To limit what the token can decrypt, change its scope or grants in seekrit. See [`@setValuesBulk()`](/reference/root-decorators/#setvaluesbulk).
 
 ### Groups, references, and rotation
 
-The first lookup in a load fetches the encrypted environment. All named and bulk lookups in that load share the result. The SDK merges composed groups with application secrets, with the application value winning when both define the same name. It then expands Seekrit references such as `${DB_HOST}`. For example, a group can define a connection string using `${DB_HOST}` and each application environment can supply its own host. Managed agent login files are excluded from the values available to the schema. See [Seekrit secret references](https://seekrit.dev/docs/guides/references).
+The first lookup in a load fetches the encrypted environment. All named and bulk lookups in that load share the result. The SDK merges composed groups with application secrets, with the application value winning when both define the same name. It then expands seekrit references such as `${DB_HOST}`. For example, a group can define a connection string using `${DB_HOST}` and each application environment can supply its own host. Managed agent login files are excluded from the values available to the schema. See [seekrit secret references](https://seekrit.dev/docs/guides/references).
 
-A fresh `varlock run` fetches the current values. After rotating a secret in Seekrit, restart an application launched with `varlock run` to replace its existing environment. To rotate the service token itself, mint a replacement for the same environment, update the shell or CI secret, verify a fresh load, and revoke the old token in Seekrit.
+A fresh `varlock run` fetches the current values. After rotating a secret in seekrit, restart an application launched with `varlock run` to replace its existing environment. To rotate the service token itself, mint a replacement for the same environment, update the shell or CI secret, verify a fresh load, and revoke the old token in seekrit.
 
 ### Use a secret with Varlock's credential proxy
 
@@ -163,13 +163,13 @@ For a process that should receive a placeholder, attach a Varlock proxy rule to 
 PAYMENTS_KEY=seekrit("STRIPE_SECRET_KEY")
 ```
 
-Start the application with `varlock proxy run -- npm start`. The app sees a placeholder for `PAYMENTS_KEY`. When a matching request passes through Varlock, its broker substitutes the key from Seekrit. See [running the credential proxy](/guides/proxy/running/) and [proxy rules](/guides/proxy/rules/).
+Start the application with `varlock proxy run -- npm start`. The app sees a placeholder for `PAYMENTS_KEY`. When a matching request passes through Varlock, its broker substitutes the key from seekrit. See [running the credential proxy](/guides/proxy/running/) and [proxy rules](/guides/proxy/rules/).
 
 ## Reference
 
 | API | Arguments | Behavior |
 | --- | --- | --- |
-| `@initSeekrit()` | `token` (required), `apiUrl` (optional) | Initializes one Seekrit application environment per active schema. The hosted API defaults to `https://api.seekrit.dev`. |
+| `@initSeekrit()` | `token` (required), `apiUrl` (optional) | Initializes one seekrit application environment per active schema. The hosted API defaults to `https://api.seekrit.dev`. |
 | `seekritServiceToken` | None | Marks a full v2 service token sensitive and internal. Use it on the schema item referenced by `token`. |
 | `seekrit()` | Optional positional secret name | Reads one case-sensitive name. With no argument it uses the enclosing item's key. |
 | `seekritBulk()` | None | Returns the resolved environment as JSON for `@setValuesBulk()`. Pass selection options such as `pick` to the decorator. |
@@ -179,7 +179,7 @@ Start the application with `varlock proxy run -- npm start`. The app sees a plac
 | Symptom | What to check |
 | --- | --- |
 | The service token is missing or invalid | Set `SEEKRIT_TOKEN` for the process running Varlock. Copy the entire v2 token from the one-time creation dialog. The shorter value from `seekrit token auth` contains only the HTTP credential. |
-| Seekrit returns HTTP 401 or 403 | Check that the token is active on the selected API, bound to the intended app environment, and granted access to its keys and any composed groups. |
-| `No secret named … in this Seekrit environment` | Compare the exact spelling in the app environment or one of its groups. For a renamed item, pass the Seekrit name explicitly. For an optional name, use the bulk-loading pattern above. |
+| seekrit returns HTTP 401 or 403 | Check that the token is active on the selected API, bound to the intended app environment, and granted access to its keys and any composed groups. |
+| `No secret named … in this seekrit environment` | Compare the exact spelling in the app environment or one of its groups. For a renamed item, pass the seekrit name explicitly. For an optional name, use the bulk-loading pattern above. |
 | Decryption fails | Verify that the runtime received the complete token and that its public key has a grant for each environment being loaded. A private key from another token cannot unwrap those grants. |
 | A bulk-loaded key still has its previous value | Start a fresh process and check for an exported variable or a higher-priority file such as `.env.local`. Those can override a bulk value declared in `.env.schema`. |

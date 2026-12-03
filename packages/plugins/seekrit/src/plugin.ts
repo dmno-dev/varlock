@@ -11,7 +11,7 @@ plugin.standardVars = {
 
 plugin.registerDataType({
   name: 'seekritServiceToken',
-  typeDescription: 'A Seekrit service token bound to an application environment',
+  typeDescription: 'A seekrit service token bound to an application environment',
   sensitive: true,
   internal: true,
 });
@@ -33,9 +33,9 @@ plugin.registerRootDecorator({
     if (client) throw new SchemaError('Define @initSeekrit once per active schema');
     const token = await args.token.resolve();
     const apiUrl = args.apiUrl ? await args.apiUrl.resolve() : DEFAULT_API_URL;
-    if (typeof token !== 'string' || !token) throw new ResolutionError('A Seekrit service token is required');
+    if (typeof token !== 'string' || !token) throw new ResolutionError('A seekrit service token is required');
     if (typeof apiUrl !== 'string' || !URL.canParse(apiUrl) || !/^https?:\/\//i.test(apiUrl)) {
-      throw new ResolutionError('Seekrit apiUrl must be an HTTP or HTTPS URL');
+      throw new ResolutionError('seekrit apiUrl must be an HTTP or HTTPS URL');
     }
     client = new Seekrit({ token, apiUrl, interpolate: false });
   },
@@ -44,18 +44,18 @@ plugin.registerRootDecorator({
 async function loadValues(source: Seekrit) {
   try {
     const values = await source.resolve();
-    // Seekrit stores managed agent login files alongside secrets. Exclude them
-    // before expanding references, as the Seekrit CLI does for env exports.
+    // seekrit stores managed agent login files alongside secrets. Exclude them
+    // before expanding references, as the seekrit CLI does for env exports.
     const env = Object.fromEntries(Object.entries(values).filter(([, value]) => !value.startsWith('{"kind":"seekrit.agent-login/')));
     return interpolateSecrets(env).values;
   } catch (err) {
     // Server response bodies can contain arbitrary text. Report the failure
     // without including response contents or credential material in diagnostics.
-    if (err instanceof SeekritApiError) throw new ResolutionError(`Seekrit returned HTTP ${err.status}`);
+    if (err instanceof SeekritApiError) throw new ResolutionError(`seekrit returned HTTP ${err.status}`);
     if (err instanceof SeekritCryptoError || err instanceof SeekritReferenceError) {
-      throw new ResolutionError(`Could not resolve the Seekrit environment (${err.code})`);
+      throw new ResolutionError(`Could not resolve the seekrit environment (${err.code})`);
     }
-    throw new ResolutionError('Could not load the Seekrit environment. Check the API URL and connectivity.');
+    throw new ResolutionError('Could not load the seekrit environment. Check the API URL and connectivity.');
   }
 }
 
@@ -67,7 +67,7 @@ function readValues() {
 
 plugin.registerResolverFunction({
   name: 'seekrit',
-  label: 'Read a Seekrit secret',
+  label: 'Read a seekrit secret',
   impliesSensitive: true,
   argsSchema: { type: 'array', arrayMaxLength: 1 },
   process() {
@@ -79,16 +79,16 @@ plugin.registerResolverFunction({
   },
   async resolve({ name, itemKey }) {
     const key = name ? await name.resolve() : itemKey;
-    if (typeof key !== 'string' || !key) throw new ResolutionError('Seekrit requires a secret name');
+    if (typeof key !== 'string' || !key) throw new ResolutionError('seekrit requires a secret name');
     const values = await readValues();
-    if (!Object.hasOwn(values, key)) throw new ResolutionError(`No secret named ${key} in this Seekrit environment`);
+    if (!Object.hasOwn(values, key)) throw new ResolutionError(`No secret named ${key} in this seekrit environment`);
     return values[key];
   },
 });
 
 plugin.registerResolverFunction({
   name: 'seekritBulk',
-  label: 'Load a Seekrit environment',
+  label: 'Load a seekrit environment',
   impliesSensitive: true,
   argsSchema: { type: 'array', arrayMaxLength: 0 },
   async resolve() { return JSON.stringify(await readValues()); },
