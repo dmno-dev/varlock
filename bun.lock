@@ -499,6 +499,20 @@
         "varlock": "workspace:^",
       },
     },
+    "packages/plugins/seekrit": {
+      "name": "@varlock/seekrit-plugin",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@seekrit/sdk": "^0.12.0",
+        "@types/node": "catalog:",
+        "tsdown": "catalog:",
+        "varlock": "workspace:^",
+        "vitest": "catalog:",
+      },
+      "peerDependencies": {
+        "varlock": "workspace:^",
+      },
+    },
     "packages/tsconfig": {
       "name": "@varlock/tsconfig",
       "version": "0.0.0",
@@ -1434,6 +1448,8 @@
 
     "@secretlint/types": ["@secretlint/types@10.2.2", "", {}, "sha512-Nqc90v4lWCXyakD6xNyNACBJNJ0tNCwj2WNk/7ivyacYHxiITVgmLUFXTBOeCdy79iz6HtN9Y31uw/jbLrdOAg=="],
 
+    "@seekrit/sdk": ["@seekrit/sdk@0.12.0", "", { "peerDependencies": { "react": ">=18.3.0" }, "optionalPeers": ["react"] }, "sha512-uslPLb3EFVaHAc8A34apQPvdsJTxHBJPO2nF2ygJXugq75URXFy7vC4L4em7O9tOTKHyMK2BRq8XhqAS+Nt/tQ=="],
+
     "@shikijs/core": ["@shikijs/core@4.0.2", "", { "dependencies": { "@shikijs/primitive": "4.0.2", "@shikijs/types": "4.0.2", "@shikijs/vscode-textmate": "^10.0.2", "@types/hast": "^3.0.4", "hast-util-to-html": "^9.0.5" } }, "sha512-hxT0YF4ExEqB8G/qFdtJvpmHXBYJ2lWW7qTHDarVkIudPFE6iCIrqdgWxGn5s+ppkGXI0aEGlibI0PAyzP3zlw=="],
 
     "@shikijs/engine-javascript": ["@shikijs/engine-javascript@4.0.2", "", { "dependencies": { "@shikijs/types": "4.0.2", "@shikijs/vscode-textmate": "^10.0.2", "oniguruma-to-es": "^4.3.4" } }, "sha512-7PW0Nm49DcoUIQEXlJhNNBHyoGMjalRETTCcjMqEaMoJRLljy1Bi/EGV3/qLBgLKQejdspiiYuHGQW6dX94Nag=="],
@@ -1721,6 +1737,8 @@
     "@varlock/passbolt-plugin": ["@varlock/passbolt-plugin@workspace:packages/plugins/passbolt"],
 
     "@varlock/proton-pass-plugin": ["@varlock/proton-pass-plugin@workspace:packages/plugins/proton-pass"],
+
+    "@varlock/seekrit-plugin": ["@varlock/seekrit-plugin@workspace:packages/plugins/seekrit"],
 
     "@varlock/tsconfig": ["@varlock/tsconfig@workspace:packages/tsconfig"],
 

@@ -1,0 +1,5 @@
+{
+  "extends": "@varlock/tsconfig/plugin.tsconfig.json",
+  "include": ["**/*.ts"],
+  "exclude": ["dist", "node_modules"]
+}

@@ -360,6 +360,13 @@ export const WORKS_WITH_TILES: Array<WorksWithTile> = [
     href: '/plugins/proton-pass/',
     category: 'secrets',
   },
+  {
+    id: 'seekrit',
+    title: 'Seekrit',
+    icon: 'seekrit-logo',
+    href: '/plugins/seekrit/',
+    category: 'secrets',
+  },
 
   // ─── Deployments & environments ───
   {
