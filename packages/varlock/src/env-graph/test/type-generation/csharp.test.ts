@@ -98,6 +98,61 @@ describe('generateCsharpEnvSrc', () => {
     expect(src).toContain('Keys omitted from this typed module (not valid identifiers): _2FA_SECRET');
     expect(src).toContain('"_2FA_SECRET"');
   });
+
+  test('skips keys that PascalCase to generated or inherited class members', async () => {
+    const { fields } = await loadFixtureFields(outdent`
+      # @defaultSensitive=false
+      # ---
+      LOAD=x                 # @required @public
+      SENSITIVE_KEYS=s       # @required @sensitive
+      DECRYPT_BLOB=d         # @required @public
+      GET_TYPE=g             # @required @public
+      OK_KEY=a               # @required @public
+    `);
+    const src = generateCsharpEnvSrc(fields);
+
+    for (const prop of ['Load', 'SensitiveKeys', 'DecryptBlob', 'GetType']) {
+      expect(src).not.toContain(` ${prop} { get; init; }`);
+    }
+    expect(src).toContain('public static Env Load()');
+    expect(src).toContain('public static readonly IReadOnlySet<string> SensitiveKeys');
+    expect(src).toContain('public required string OkKey { get; init; }');
+    expect(src).toContain(
+      'Keys omitted from this typed module (not valid identifiers): LOAD, SENSITIVE_KEYS, DECRYPT_BLOB, GET_TYPE',
+    );
+    // skipped keys still feed the sensitive-key set so redaction does not miss them
+    expect(src).toContain('"SENSITIVE_KEYS"');
+  });
+
+  test('skips keys that PascalCase to the enclosing class name', async () => {
+    const { fields } = await loadFixtureFields(outdent`
+      # @defaultSensitive=false
+      # ---
+      ENV=x        # @required @public
+      OTHER_KEY=a  # @required @public
+    `);
+    const src = generateCsharpEnvSrc(fields);
+
+    expect(src).not.toContain(' Env { get; init; }');
+    expect(src).toContain('public required string OtherKey { get; init; }');
+    expect(src).toContain('Keys omitted from this typed module (not valid identifiers): ENV');
+    expect(src).toContain('"ENV"');
+  });
+
+  test('skips keys that PascalCase to a custom class name', async () => {
+    const { fields } = await loadFixtureFields(outdent`
+      # @defaultSensitive=false
+      # ---
+      APP_ENV=x      # @required @public
+      OTHER_KEY=a    # @required @public
+    `);
+    const src = generateCsharpEnvSrc(fields, { className: 'AppEnv' });
+
+    expect(src).not.toContain(' AppEnv { get; init; }');
+    expect(src).toContain('public required string OtherKey { get; init; }');
+    expect(src).toContain('Keys omitted from this typed module (not valid identifiers): APP_ENV');
+    expect(src).toContain('"APP_ENV"');
+  });
   test('composite (array/object) types surface as JsonElement', async () => {
     const { fields } = await loadFixtureFields(COMPOSITE_TYPE_FIXTURE);
     const src = generateCsharpEnvSrc(fields);

@@ -114,6 +114,21 @@ function isCsharpReserved(name: string): boolean {
   return CSHARP_KEYWORDS.has(name);
 }
 
+// Members the generated class declares itself, plus the object members a property would hide.
+// A config key that PascalCases to one of these cannot become a property: it would be a duplicate
+// member (CS0102) or hide an inherited member (CS0108), breaking the whole generated module.
+const CSHARP_GENERATED_MEMBERS = new Set([
+  'Load',
+  'SensitiveKeys',
+  'DecryptBlob',
+  'GetType',
+  'ToString',
+  'Equals',
+  'GetHashCode',
+  'MemberwiseClone',
+  'Finalize',
+]);
+
 /** one or more identifiers joined by dots, e.g. `App.Config` */
 const CSHARP_NAMESPACE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 
@@ -207,19 +222,19 @@ export function generateCsharpEnvSrc(
   fields: Array<ResolvedFieldType>,
   opts?: { namespace?: unknown, className?: unknown },
 ): string {
-  const { safe, skipped } = partitionRepresentableKeys(
-    fields,
-    (k) => {
-      const name = snakeToPascalCase(k);
-      return !CSHARP_IDENTIFIER.test(name) || isCsharpReserved(name);
-    },
-  );
-  assertNoFieldNameCollisions(safe, snakeToPascalCase, 'C#');
-
   const className = opts?.className === undefined ? 'Env' : String(opts.className);
   if (!IDENTIFIER_SAFE_KEY.test(className) || isCsharpReserved(className)) {
     throw new Error(`@generateCsharpEnv - \`class\` must be a valid C# class name (got ${JSON.stringify(opts?.className)})`);
   }
+
+  const { safe, skipped } = partitionRepresentableKeys(
+    fields,
+    (k) => {
+      const name = snakeToPascalCase(k);
+      return !CSHARP_IDENTIFIER.test(name) || isCsharpReserved(name) || CSHARP_GENERATED_MEMBERS.has(name) || name === className;
+    },
+  );
+  assertNoFieldNameCollisions(safe, snakeToPascalCase, 'C#');
 
   let namespace: string | undefined;
   if (opts?.namespace !== undefined && String(opts.namespace).trim() !== '') {
