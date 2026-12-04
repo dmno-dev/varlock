@@ -9,24 +9,42 @@ import AppKit
 /// session. Sessions are identified by TTY device (for terminal processes)
 /// or by a stable ancestor PID (for GUI-spawned processes like VSCode extensions).
 ///
-/// Biometric reuse timeout is handled by macOS via `touchIDAuthenticationAllowableReuseDuration`.
-/// This manager handles per-session scoping, explicit invalidation (lock command),
-/// and system events (sleep, screen lock).
+/// Cached contexts expire after `sessionIdleTimeout` with no gated use; each use
+/// extends the session. Gated actions like keychain reads only check that an
+/// authenticated context exists, so the daemon must track the expiry itself.
+/// macOS may additionally re-prompt for Secure Enclave key operations on its
+/// own schedule, which the daemon does not control. This manager also handles
+/// explicit invalidation (lock command) and system events (sleep, screen lock).
 final class SessionManager {
-    /// How long Touch ID stays unlocked per terminal before re-prompting (seconds).
+    /// How long a session stays unlocked with no gated use before re-prompting
+    /// (seconds). Each successful use resets the clock.
+    static let sessionIdleTimeout: TimeInterval = 300 // 5 minutes
+
     /// Passed to macOS via `touchIDAuthenticationAllowableReuseDuration`.
-    static let sessionTimeout: TimeInterval = 300 // 5 minutes
+    static let biometricReuseDuration: TimeInterval = 300 // 5 minutes (macOS max)
 
     /// Max time to wait for evaluatePolicy (biometric prompt) before giving up.
     /// Prevents the daemon from hanging forever if the prompt is dismissed oddly
     /// or the Secure Enclave stops responding.
     static let biometricTimeoutSeconds: TimeInterval = 60
 
+    /// Prompt reason used when there is no caller-specific hint
+    static let defaultPromptReason = "decrypt your secrets"
+
     /// How long the daemon stays alive with no connections at all
     static let daemonInactivityTimeout: TimeInterval = 1800 // 30 minutes
 
-    /// Per-session cached LAContext (macOS owns the timeout via reuse duration)
-    private var contexts: [String: LAContext] = [:]
+    private struct CachedContext {
+        let context: LAContext
+        var lastUsedAt: Date
+
+        var isExpired: Bool {
+            Date().timeIntervalSince(lastUsedAt) >= SessionManager.sessionIdleTimeout
+        }
+    }
+
+    /// Per-session cached LAContext, with the time it was last used
+    private var contexts: [String: CachedContext] = [:]
     private let queue = DispatchQueue(label: "dev.varlock.session")
 
     /// Called when the daemon should shut down due to inactivity
@@ -46,21 +64,33 @@ final class SessionManager {
     // MARK: - Public API
 
     /// Get or create an authenticated LAContext for the given session.
-    /// On first call per session, triggers Touch ID. Subsequent calls within the
-    /// reuse duration return the cached context without re-prompting.
+    /// On first call per session, triggers Touch ID. Subsequent calls within
+    /// `sessionIdleTimeout` of the previous one return the cached context
+    /// without re-prompting, and extend the session.
+    ///
+    /// `reason` is shown in the prompt ("Varlock is trying to <reason>") and is
+    /// only evaluated when a prompt is actually needed.
     ///
     /// Processes with no identifiable session always require fresh authentication.
-    func getAuthenticatedContext(sessionId: String?) throws -> LAContext {
+    func getAuthenticatedContext(
+        sessionId: String?,
+        reason: @autoclosure () -> String = SessionManager.defaultPromptReason
+    ) throws -> LAContext {
         return try queue.sync {
             // Check for cached context from a previous auth in this session
-            if let key = sessionId, let context = contexts[key] {
-                resetDaemonTimer()
-                return context
+            if let key = sessionId, let cached = contexts[key] {
+                if !cached.isExpired {
+                    contexts[key]?.lastUsedAt = Date()
+                    resetDaemonTimer()
+                    return cached.context
+                }
+                cached.context.invalidate()
+                contexts.removeValue(forKey: key)
             }
 
             // Need fresh auth (first time for this session, or always for unidentifiable callers)
             let context = LAContext()
-            context.touchIDAuthenticationAllowableReuseDuration = SessionManager.sessionTimeout
+            context.touchIDAuthenticationAllowableReuseDuration = SessionManager.biometricReuseDuration
 
             // Use deviceOwnerAuthentication which accepts Touch ID, Apple Watch,
             // or device password — works on machines without biometrics and
@@ -77,7 +107,7 @@ final class SessionManager {
 
             context.evaluatePolicy(
                 .deviceOwnerAuthentication,
-                localizedReason: "decrypt your secrets"
+                localizedReason: reason()
             ) { success, error in
                 if !success {
                     evalError = error
@@ -98,7 +128,7 @@ final class SessionManager {
             // Only cache if the process has a session identity to scope to.
             // Unidentifiable callers get a fresh context every time.
             if let key = sessionId {
-                contexts[key] = context
+                contexts[key] = CachedContext(context: context, lastUsedAt: Date())
             }
             resetDaemonTimer()
 
@@ -109,8 +139,8 @@ final class SessionManager {
     /// Invalidate all sessions (used by lock command, sleep/lock events).
     func invalidateAllSessions() {
         queue.sync {
-            for (_, context) in contexts {
-                context.invalidate()
+            for (_, cached) in contexts {
+                cached.context.invalidate()
             }
             contexts.removeAll()
         }
@@ -124,20 +154,20 @@ final class SessionManager {
         }
     }
 
-    /// Whether the given session has a cached context.
+    /// Whether the given session has an unexpired cached context.
     /// Always returns false for unidentifiable callers (they never cache).
-    /// Note: the session may still re-prompt if macOS's reuse duration has expired.
     func isSessionWarm(sessionId: String?) -> Bool {
         guard let key = sessionId else { return false }
         return queue.sync {
-            return contexts[key] != nil
+            guard let cached = contexts[key] else { return false }
+            return !cached.isExpired
         }
     }
 
-    /// Whether any session has a cached context.
+    /// Whether any session has an unexpired cached context.
     func hasAnySessions() -> Bool {
         return queue.sync {
-            return !contexts.isEmpty
+            return contexts.values.contains { !$0.isExpired }
         }
     }
 
