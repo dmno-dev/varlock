@@ -22,7 +22,7 @@ final class IPCServer {
     private var isRunning = false
 
     /// Handler for incoming messages. Second parameter is the peer's TTY identity (nil if unknown).
-    var messageHandler: ((_ message: [String: Any], _ sessionId: String?) -> [String: Any])?
+    var messageHandler: ((_ message: [String: Any], _ sessionId: String?, _ peerPid: pid_t?) -> [String: Any])?
 
     /// Called after accept (new client) and after each successfully parsed JSON message.
     var onConnectionActivity: (() -> Void)?
@@ -334,8 +334,9 @@ final class IPCServer {
         }
 
         // Resolve the peer's session identity once per connection
+        let peerPid = getPeerPid(fd: fd)
         let sessionId: String?
-        if let peerPid = getPeerPid(fd: fd) {
+        if let peerPid {
             sessionId = getSessionIdentifier(forPid: peerPid)
         } else {
             sessionId = nil
@@ -370,7 +371,7 @@ final class IPCServer {
             onConnectionActivity?()
 
             // Handle message with the peer's TTY identity
-            let response = messageHandler?(json, sessionId) ?? ["error": "No handler"]
+            let response = messageHandler?(json, sessionId, peerPid) ?? ["error": "No handler"]
             sendResponse(fd: fd, id: json["id"] as? String, response: response)
         }
     }
