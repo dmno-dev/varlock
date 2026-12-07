@@ -568,6 +568,12 @@ const VARLOCK_INIT_MODULE_ID = '\0varlock-ssr-init';
  */
 const VARLOCK_CLIENT_INIT_MODULE_SPECIFIER = 'virtual:varlock-client-init';
 const VARLOCK_CLIENT_INIT_MODULE_ID = `\0${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}`;
+/**
+ * A client init global, read by the varlock runtime module that relies on it.
+ * Any other module mentioning it just gains a harmless import of the init module.
+ */
+const CLIENT_INIT_GLOBAL_MARKER = '__varlockThrowOnMissingKeys';
+const ESM_SCRIPT_EXTS = ['js', 'mjs', 'ts', 'mts', 'jsx', 'tsx'];
 
 /**
  * The statement in react-server-dom-*-server.*.development.js that installs React's dev-only
@@ -903,6 +909,23 @@ See https://varlock.dev/integrations/vite/ for more details.
           magicString ||= new MagicString(code);
           magicString.prepend(`import '${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}';\n`);
         }
+      }
+
+      // Entry injection alone does not guarantee order in builds: custom chunking
+      // (e.g. `manualChunks`) can move a module that reads ENV at load time into
+      // a chunk that evaluates before the entry chunk's body. So the varlock
+      // runtime module that reads the init globals also imports the init module,
+      // making it a dependency of every ENV read. Matched on the code because
+      // that module lives in a hashed chunk of the varlock package. (Dev serves
+      // unbundled ESM, where the entry import already runs first.) CommonJS is
+      // skipped, since an ESM import would break it.
+      if (
+        !isDevEnv && !options?.ssr && id !== VARLOCK_CLIENT_INIT_MODULE_ID
+        && ESM_SCRIPT_EXTS.includes(fileExt) && code.includes(CLIENT_INIT_GLOBAL_MARKER)
+      ) {
+        debug(`importing client init from varlock runtime: ${id}`);
+        magicString ||= new MagicString(code);
+        magicString.prepend(`import '${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}';\n`);
       }
 
       // React's dev-only RSC console replay (react-server-dom-*-server.*.development.js) wraps

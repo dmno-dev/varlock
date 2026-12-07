@@ -190,6 +190,20 @@ export function defineViteTests(
           fileAssertions: [loadTimeInitOrder],
         });
       }
+
+      // With custom chunking, the module reading ENV can end up in a chunk that
+      // evaluates before the entry chunk, so the init must travel with the
+      // varlock runtime into that chunk rather than relying on the entry.
+      viteEnv.describeScenario('client init runs before entry imports (manualChunks)', {
+        command: 'vite build',
+        templateFiles: {
+          'vite.config.ts': 'vite-configs/vite.config.manual-chunks.ts',
+          'index.html': 'html/basic.html',
+          'src/main.ts': 'pages/load-time-env-page.ts',
+          'src/load-time-env.ts': 'pages/load-time-env-module.ts',
+        },
+        fileAssertions: [{ ...loadTimeInitOrder, fileGlob: 'dist/assets/reader-*.js' }],
+      });
     });
 
     // ---- HTML constant replacement ----
