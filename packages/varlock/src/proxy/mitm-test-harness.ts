@@ -89,6 +89,8 @@ export async function openMitmTunnel(
   proxyUrl: string,
   proxyCaPem: string,
   targetPort: number,
+  /** ALPN offered to the proxy's MITM server (e.g. `['h2']` for an HTTP/2-only client). Default none. */
+  alpn?: Array<string>,
 ): Promise<tls.TLSSocket> {
   const proxy = new URL(proxyUrl);
   const rawSocket = net.connect(Number(proxy.port), proxy.hostname);
@@ -105,7 +107,9 @@ export async function openMitmTunnel(
     rawSocket.write(`CONNECT ${UPSTREAM_HOST}:${targetPort} HTTP/1.1\r\nHost: ${UPSTREAM_HOST}:${targetPort}\r\n\r\n`);
   });
 
-  const tlsSocket = tls.connect({ socket: rawSocket, host: UPSTREAM_HOST, ca: [proxyCaPem] });
+  const tlsSocket = tls.connect({
+    socket: rawSocket, host: UPSTREAM_HOST, ca: [proxyCaPem], ...(alpn ? { ALPNProtocols: alpn } : {}),
+  });
   await new Promise<void>((resolve, reject) => {
     tlsSocket.once('error', reject);
     tlsSocket.once('secureConnect', () => {
