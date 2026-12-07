@@ -560,6 +560,12 @@ export function buildVarlockSsrInitCode(opts: VarlockSsrInitCodeOptions = {}): s
 // consumer's — causing spurious type errors. Since Vite's `plugins` config
 // is loosely typed, this is functionally equivalent.
 const VARLOCK_INIT_MODULE_ID = '\0varlock-ssr-init';
+/**
+ * Client init for builds whose entry is an HTML file. The HTML module is the
+ * rollup entry there (its scripts are only imported by it), so we import this
+ * first from the HTML module, which runs it before any of the page's scripts.
+ */
+const VARLOCK_CLIENT_INIT_MODULE_ID = '\0varlock-client-init';
 
 /**
  * The statement in react-server-dom-*-server.*.development.js that installs React's dev-only
@@ -664,6 +670,16 @@ export function varlockVitePlugin(
     }
   }
 
+  /** statements that set up the varlock runtime in client (browser) code */
+  function buildClientInitCode(isDev: boolean) {
+    const lines = ['globalThis.__varlockThrowOnMissingKeys = true;'];
+    if (isDev) {
+      lines.push(`globalThis.__varlockValidKeys = ${JSON.stringify(Object.keys(varlockLoadedEnv?.config || {}))};`);
+    }
+    lines.push(`globalThis.__varlockPublicDynamicKeys = ${JSON.stringify(publicDynamicKeys)};`);
+    return lines;
+  }
+
   const lifecyclePlugin = {
     name: 'varlock-dev-key-lifecycle',
     enforce: 'pre',
@@ -682,12 +698,16 @@ export function varlockVitePlugin(
     enforce: 'post',
 
     resolveId(id) {
-      if (id === VARLOCK_INIT_MODULE_ID) return id;
+      if (id === VARLOCK_INIT_MODULE_ID || id === VARLOCK_CLIENT_INIT_MODULE_ID) return id;
     },
     load(id) {
       if (id === VARLOCK_INIT_MODULE_ID) {
         // `this.environment` exists in vite 6+ (environments API)
         return buildInitModuleCode(this.environment?.name);
+      }
+      if (id === VARLOCK_CLIENT_INIT_MODULE_ID) {
+        // only imported from HTML entries during builds, so never dev
+        return buildClientInitCode(false).join('\n');
       }
     },
 
@@ -863,6 +883,24 @@ See https://varlock.dev/integrations/vite/ for more details.
       }
       if (vitePluginOptions?.ssrEntryModuleIds?.includes(id)) isEntry = true;
 
+      // When the build input is an HTML file (a standard SPA), the HTML module is
+      // the entry and the scripts it loads are not, so none of them passes the
+      // check above. Vite turns the HTML into a JS module that imports those
+      // scripts, so import the client init from it, ahead of everything else.
+      if (!isEntry && !isDevEnv && !options?.ssr && fileExt === 'html') {
+        let isHtmlEntry = false;
+        try {
+          isHtmlEntry = !!this.getModuleInfo(id)?.isEntry;
+        } catch {
+          // ignore - see above
+        }
+        if (isHtmlEntry) {
+          debug(`detected html entry: ${id}`);
+          magicString ||= new MagicString(code);
+          magicString.prepend(`import '${VARLOCK_CLIENT_INIT_MODULE_ID}';\n`);
+        }
+      }
+
       // React's dev-only RSC console replay (react-server-dom-*-server.*.development.js) wraps
       // every console method when it loads and serializes the ORIGINAL call args into the
       // flight stream, so the browser devtools can show server logs. It loads after our init
@@ -899,15 +937,7 @@ See https://varlock.dev/integrations/vite/ for more details.
           injectCode.push(`import '${VARLOCK_INIT_MODULE_ID}';`);
         } else {
           // Client entry
-          injectCode.push('globalThis.__varlockThrowOnMissingKeys = true;');
-          if (isDevEnv) {
-            injectCode.push(
-              `globalThis.__varlockValidKeys = ${JSON.stringify(Object.keys(varlockLoadedEnv?.config || {}))};`,
-            );
-          }
-          injectCode.push(
-            `globalThis.__varlockPublicDynamicKeys = ${JSON.stringify(publicDynamicKeys)};`,
-          );
+          injectCode.push(...buildClientInitCode(isDevEnv));
         }
 
         injectCode.push('// -------- ');

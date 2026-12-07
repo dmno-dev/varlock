@@ -149,6 +149,17 @@ export function defineViteTests(
             shouldNotContain: ['public-dynamic-value', 'super-secret-value'],
           },
           {
+            // index.html is the build input, so the script it loads is not a
+            // rollup entry; the client init must still be injected (issue #1337)
+            description: 'client init code is injected for an HTML entry',
+            fileGlob: 'dist/assets/*.js',
+            shouldContain: [
+              // minified output, so no spaces around `=`
+              '__varlockThrowOnMissingKeys=',
+              '__varlockPublicDynamicKeys=[',
+            ],
+          },
+          {
             description: 'static public var is still replaced',
             fileGlob: 'dist/assets/*.js',
             shouldContain: ['public-test-value'],
