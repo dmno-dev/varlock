@@ -20,6 +20,7 @@
 import path from 'node:path';
 import { MappedCodeBuilder, SpanMapFeature as F, type PositionEncoding } from 'ts-content-mapper';
 import type { Repaired } from './repair';
+import { validateStaticValue } from './shape';
 
 export const KEY_F = F.Hover | F.Definition | F.TypeDefinition | F.References | F.DocumentHighlights | F.Rename
   | F.Completion | F.SignatureHelp;
@@ -76,10 +77,11 @@ export type LowerArgs = {
   api: { text: string },
   positionEncoding: PositionEncoding,
   importMode?: 'keys' | 'module',
+  hiddenSchemaKeys?: Array<string>,
 };
 
 export function lowerSchema({
-  content, fileName, graph, source, repaired, api, positionEncoding, importMode = 'keys',
+  content, fileName, graph, source, repaired, api, positionEncoding, importMode = 'keys', hiddenSchemaKeys = [],
 }: LowerArgs) {
   const T = repaired.text;
   const toOrig = repaired.toOrig;
@@ -120,10 +122,15 @@ export function lowerSchema({
 
   b.append('export {};\n');
   b.append(`import type { CoercedEnvSchema as __S } from './${base}';\n`);
-  // @internal items are left out of CoercedEnvSchema but are valid targets of $KEY / ref() inside the schema
-  const internalKeys = Object.keys(graph.configSchema ?? {}).filter((k) => graph.configSchema[k]?.isInternal);
-  const internalProps = internalKeys.map((k) => `readonly ${IDENT.test(k) ? k : JSON.stringify(k)}: unknown`).join('; ');
-  b.append(`declare const ENV: __S${internalKeys.length ? ` & { ${internalProps} }` : ''};\n`);
+  // @internal items (and sensitive keys when audience='public') are omitted from CoercedEnvSchema but valid in $KEY/ref()
+  const extraEnvKeys = [
+    ...new Set([
+      ...Object.keys(graph.configSchema ?? {}).filter((k) => graph.configSchema[k]?.isInternal),
+      ...hiddenSchemaKeys,
+    ]),
+  ];
+  const extraEnvProps = extraEnvKeys.map((k) => `readonly ${IDENT.test(k) ? k : JSON.stringify(k)}: unknown`).join('; ');
+  b.append(`declare const ENV: __S${extraEnvKeys.length ? ` & { ${extraEnvProps} }` : ''};\n`);
   // completion probes copy the bare word into virtual TS: only emit them for words that can still become a
   // resolver name, so a static secret (`TOKEN=sk_live_abc`) never lands in virtual code, logs or hovers
   const resolverNames = Object.keys(graph.registeredResolverFunctions).filter((n) => !n.startsWith('\0'));
@@ -492,23 +499,7 @@ export function lowerSchema({
 
   // varlock's own coerce()+validate() on a static value, reported as a TS error on the value span
   function checkStaticValue(itemKey: string, v: any, cfg: any) {
-    const raw = v.unescapedValue ?? v.value;
-    if (raw === undefined || raw === '') return;
-    let msgs: Array<string> = [];
-    // warnings (e.g. url protocol notices) stay warnings
-    const isErr = (e: any) => e instanceof Error && !(e as any).isWarning;
-    try {
-      const c = cfg.dataType.coerce(raw);
-      if (isErr(c)) {
-        msgs = [c.message];
-      } else if (!(c instanceof Error)) {
-        const r = cfg.dataType.validate(c);
-        if (isErr(r)) msgs = [r.message];
-        else if (Array.isArray(r)) msgs = r.filter(isErr).map((e) => e.message);
-      }
-    } catch (e) {
-      msgs = [(e as Error).message];
-    }
+    const msgs = validateStaticValue(cfg.dataType, v);
     const vs = span(v)!;
     for (const m of msgs) {
       invalid(`${itemKey}: ${m}`, vs[0], vs[1]);

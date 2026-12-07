@@ -12,9 +12,13 @@
   "files": ["dist"],
   "typescript": {
     "contentMapper": {
-      "exec": ["node", "dist/server.mjs"],
+      "exec": [
+        "node",
+        "dist/server.mjs"
+      ],
+      "extensions": [".schema"],
       "compilerOptions": [],
-      "dynamicConfig": false
+      "dynamicConfig": true
     }
   },
   "scripts": {
@@ -37,7 +41,7 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "dependencies": {
-    "ts-content-mapper": "0.1.0"
+    "ts-content-mapper": "0.1.1"
   },
   "peerDependencies": {
     "varlock": "workspace:^"

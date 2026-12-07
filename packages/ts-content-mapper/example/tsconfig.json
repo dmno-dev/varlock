@@ -9,9 +9,20 @@
     "skipLibCheck": true
   },
   "contentMappers": [
-    { "package": "@varlock/ts-content-mapper",
-      "extensions": [".schema"],
-      "options": { "exposeEnv": "global" } }
+    {
+      "package": "@varlock/ts-content-mapper",
+      "include": [
+        "**/.env.schema",
+        "**/*.env.schema"
+      ],
+      "options": {
+        "exposeEnv": "global"
+      }
+    }
   ],
-  "include": ["src", ".env.schema"]
+  "include": [
+    "src",
+    "**/.env.schema",
+    "**/*.env.schema"
+  ]
 }
