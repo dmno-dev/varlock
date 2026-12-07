@@ -35,7 +35,7 @@ function scan(line: string, from: number, st: ScanState): ScanState {
     }
     // trailing comment (inside brackets a `#tag` is data)
     if (c === '#' && /\s/.test(line[i - 1] ?? '') && !stack.length) break;
-    if (c === '"' || c === "'" || c === '`') {
+    if ((c === '"' || c === "'" || c === '`') && !/[A-Za-z0-9_]/.test(line[i - 1] ?? '')) {
       quote = c;
     } else if (c === '$' && line[i + 1] === '{') {
       stack.push('}');
