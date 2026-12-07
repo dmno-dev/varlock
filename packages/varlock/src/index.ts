@@ -13,6 +13,10 @@ import {
   ValidationError,
   CoercionError,
   ResolutionError,
+  collectTypeGenItems,
+  resolveFieldTypes,
+  generateTsTypesSrc,
+  findConflictingProcessEnvAugmentation,
   type SerializedEnvGraph,
 } from './env-graph';
 
@@ -75,6 +79,10 @@ export const internal = {
   checkForSchemaErrors,
   checkForConfigErrors,
   initVarlockEnv,
+  collectTypeGenItems,
+  resolveFieldTypes,
+  generateTsTypesSrc,
+  findConflictingProcessEnvAugmentation,
 };
 
 export { patchGlobalConsole } from './runtime/patch-console';
