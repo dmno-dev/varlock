@@ -72,14 +72,11 @@ afterEach(() => {
 });
 
 describe('DigitalOcean resolver integration', () => {
-  test('resolves names, keys, whole secrets, prefixes, and inference', async () => {
+  test('resolves names, keys, whole secrets, and prefixes', async () => {
     mockSecrets({
       'nyc3:prod/app/database': {
         host: 'db.example.com',
         password: 'secret-value',
-      },
-      'nyc3:prod/DATABASE_URL': {
-        url: 'postgresql://db.example.com/app',
       },
     });
 
@@ -95,8 +92,6 @@ describe('DigitalOcean resolver integration', () => {
           'DB_HOST_NAMED=doSecret("app/database#password", key="host")',
           '# @sensitive',
           'DB_CREDENTIALS=doSecret("app/database")',
-          '# @sensitive',
-          'DATABASE_URL=doSecret()',
         ].join('\n'),
       ),
       injectValues: { DIGITALOCEAN_TOKEN: 'dop_v1_explicit-token' },
@@ -105,11 +100,10 @@ describe('DigitalOcean resolver integration', () => {
         DB_HOST: 'db.example.com',
         DB_HOST_NAMED: 'db.example.com',
         DB_CREDENTIALS: '{"host":"db.example.com","password":"secret-value"}',
-        DATABASE_URL: '{"url":"postgresql://db.example.com/app"}',
       },
     })();
 
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     const databaseRequest = fetchMock.mock.calls.find(([input]) => (
       String(input).includes('app%2Fdatabase')
     ));
@@ -285,6 +279,40 @@ describe('DigitalOcean resolver integration', () => {
     expect(messages).not.toContain('dop_v1_');
     expect(messages).not.toContain('doo_v1_');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('requires an explicit secret name', async () => {
+    const graph = await pluginTest({
+      schema: schema(
+        '# @initDo(region=nyc3, token=$DIGITALOCEAN_TOKEN)',
+        'DATABASE_URL=doSecret()',
+      ),
+      injectValues: { DIGITALOCEAN_TOKEN: 'dop_v1_explicit-token' },
+      expectValues: { DATABASE_URL: Error },
+    })();
+
+    const messages = graph!.configSchema.DATABASE_URL.errors.map((error) => error.message).join('\n');
+    expect(messages).toContain('doSecret() requires a secret name');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('includes the DigitalOcean API error message in tips', async () => {
+    fetchMock.mockResolvedValue(new Response(
+      JSON.stringify({ id: 'forbidden', message: 'token lacks the secret:read scope' }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } },
+    ));
+
+    const graph = await pluginTest({
+      schema: schema(
+        '# @initDo(region=nyc3, token=$DIGITALOCEAN_TOKEN)',
+        'DB_PASSWORD=doSecret("app/database#password")',
+      ),
+      injectValues: { DIGITALOCEAN_TOKEN: 'dop_v1_explicit-token' },
+      expectValues: { DB_PASSWORD: Error },
+    })();
+
+    const tips = graph!.configSchema.DB_PASSWORD.errors.map((error) => String(error.tip)).join('\n');
+    expect(tips).toContain('DigitalOcean says: token lacks the secret:read scope');
   });
 
   test('requires region during initialization', async () => {

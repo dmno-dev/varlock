@@ -117,17 +117,19 @@ class DigitalOceanPluginInstance {
       return JSON.stringify(values);
     } catch (err) {
       if (err instanceof DigitalOceanApiError) {
+        const apiDetail = err.apiMessage ? `DigitalOcean says: ${err.apiMessage}` : undefined;
         if (err.status === 400) {
           throw new ResolutionError(`Invalid request for secret "${secretId}"`, {
             tip: [
               `Verify the secret name and region "${this.region}"`,
               'Secret names begin with a letter and may contain letters, numbers, dots, hyphens, underscores, and slashes',
-            ].join('\n'),
+              apiDetail,
+            ].filter(Boolean).join('\n'),
           });
         }
         if (err.status === 401) {
           throw new ResolutionError('DigitalOcean authentication failed', {
-            tip: FIX_AUTH_TIP,
+            tip: [FIX_AUTH_TIP, apiDetail].filter(Boolean).join('\n'),
           });
         }
         if (err.status === 403) {
@@ -135,7 +137,8 @@ class DigitalOceanPluginInstance {
             tip: [
               'Ensure the token has the secret:read scope',
               'Ensure the token has access to the team that owns the secret',
-            ].join('\n'),
+              apiDetail,
+            ].filter(Boolean).join('\n'),
           });
         }
         if (err.status === 404) {
@@ -143,7 +146,8 @@ class DigitalOceanPluginInstance {
             tip: [
               'Verify the secret exists in DigitalOcean Secrets Manager',
               'Check the secret name and region, including any configured namePrefix',
-            ].join('\n'),
+              apiDetail,
+            ].filter(Boolean).join('\n'),
           });
         }
         if (err.status === 429) {
@@ -270,8 +274,7 @@ plugin.registerResolverFunction({
   process() {
     usedSecretsManager = true;
     let instanceId: string;
-    let secretIdResolver: Resolver | undefined;
-    let inferredSecretName: string | undefined;
+    let secretIdResolver: Resolver;
     let keyResolver: Resolver | undefined;
 
     // Check for named 'key' parameter
@@ -279,17 +282,15 @@ plugin.registerResolverFunction({
       keyResolver = this.objArgs.key;
     }
 
-    // No args - auto-infer from parent config item key
     if (!this.arrArgs || this.arrArgs.length === 0) {
-      instanceId = '_default';
-      const parent = (this as any).parent;
-      const itemKey = parent?.key || '';
-      if (!itemKey) {
-        throw new SchemaError('Could not infer secret name - no parent config item key found', {
-          tip: 'Either provide a secret name as an argument, or ensure this is used within a config item',
-        });
-      }
-      inferredSecretName = itemKey;
+      // DigitalOcean secrets are always key/value sets, so inferring the secret name
+      // from the item key would only ever return a JSON blob. Require an explicit name.
+      throw new SchemaError('doSecret() requires a secret name', {
+        tip: [
+          'DigitalOcean secrets hold multiple key/value pairs, so pass the secret name and the key to select',
+          'e.g. doSecret("app/database#password") or doSecret("app/database", key="password")',
+        ].join('\n'),
+      });
     } else if (this.arrArgs.length === 1) {
       instanceId = '_default';
       secretIdResolver = this.arrArgs[0];
@@ -301,7 +302,7 @@ plugin.registerResolverFunction({
       }
       secretIdResolver = this.arrArgs[1];
     } else {
-      throw new SchemaError('Expected 0, 1, or 2 args');
+      throw new SchemaError('Expected 1 or 2 args');
     }
 
     if (!Object.values(pluginInstances).length) {
@@ -329,25 +330,17 @@ plugin.registerResolverFunction({
     }
 
     return {
-      instanceId, secretIdResolver, inferredSecretName, keyResolver,
+      instanceId, secretIdResolver, keyResolver,
     };
   },
   async resolve({
-    instanceId, secretIdResolver, inferredSecretName, keyResolver,
+    instanceId, secretIdResolver, keyResolver,
   }) {
     const selectedInstance = pluginInstances[instanceId];
 
-    let secretIdWithKey: string;
-    if (inferredSecretName) {
-      secretIdWithKey = inferredSecretName;
-    } else if (secretIdResolver) {
-      const secretId = await secretIdResolver.resolve();
-      if (typeof secretId !== 'string') {
-        throw new SchemaError('Expected secret ID to resolve to a string');
-      }
-      secretIdWithKey = secretId;
-    } else {
-      throw new SchemaError('No secret ID provided or inferred');
+    const secretIdWithKey = await secretIdResolver.resolve();
+    if (typeof secretIdWithKey !== 'string') {
+      throw new SchemaError('Expected secret ID to resolve to a string');
     }
 
     // Parse the secret ID for key extraction (using # syntax)

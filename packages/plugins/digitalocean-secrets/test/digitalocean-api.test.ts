@@ -93,7 +93,38 @@ describe('fetchDigitalOceanSecretValues', () => {
     await expect(request).rejects.toMatchObject({
       name: 'DigitalOceanApiError',
       status,
+      apiMessage: 'request failed',
+      message: `DigitalOcean Secrets Manager request failed with HTTP ${status}: request failed`,
     });
+  });
+
+  test('handles error responses without a JSON body', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('bad gateway', { status: 502 }));
+
+    await expect(fetchDigitalOceanSecretValues({
+      secretId: 'app/database',
+      region: 'nyc3',
+      token: TOKEN,
+      fetchImpl: fetchMock,
+    })).rejects.toMatchObject({
+      status: 502,
+      apiMessage: undefined,
+      message: 'DigitalOcean Secrets Manager request failed with HTTP 502',
+    });
+  });
+
+  test('times out hung requests', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((_input, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+    }));
+
+    await expect(fetchDigitalOceanSecretValues({
+      secretId: 'app/database',
+      region: 'nyc3',
+      token: TOKEN,
+      fetchImpl: fetchMock,
+      timeoutMs: 10,
+    })).rejects.toThrow('timed out after 10ms');
   });
 
   test('reports network failures', async () => {

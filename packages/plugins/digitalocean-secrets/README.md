@@ -7,7 +7,6 @@ This package is a [Varlock](https://varlock.dev) [plugin](https://varlock.dev/gu
 ## Features
 
 - Authenticate with a DigitalOcean personal access token or OAuth access token
-- Auto-infer secret names from environment variable names
 - Select individual keys using `#` syntax or the named `key` parameter
 - Return a complete secret's key-value pairs as JSON
 - Apply a configurable `namePrefix` to secret names
@@ -116,13 +115,6 @@ The resolved value is:
 {"host":"db.example.com","password":"secret-value"}
 ```
 
-Auto-infer the secret name from the configuration item name:
-
-```env-spec title=".env.schema"
-# Fetches the secret named DATABASE_URL and returns its values as JSON
-DATABASE_URL=doSecret()
-```
-
 Use a named instance:
 
 ```env-spec title=".env.schema"
@@ -138,8 +130,8 @@ Use `namePrefix` to prepend a path or prefix to every secret name:
 # @initDo(region=nyc3, token=$DIGITALOCEAN_TOKEN, namePrefix="prod/")
 # ---
 
-# Fetches prod/DATABASE_URL
-DATABASE_URL=doSecret()
+# Fetches prod/app/database and selects the url key
+DATABASE_URL=doSecret("app/database#url")
 
 # Fetches prod/app/database and selects the password key
 DB_PASSWORD=doSecret("app/database#password")
@@ -185,7 +177,6 @@ Fetch a secret from DigitalOcean Secrets Manager.
 
 **Signatures:**
 
-- `doSecret()` - Infer the secret name from the configuration item name and return all values as JSON
 - `doSecret(secretId)` - Return all values from the named secret as JSON
 - `doSecret(secretId#key)` - Return one selected value
 - `doSecret(secretId, key="key")` - Return one selected value using the named parameter
