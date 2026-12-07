@@ -166,6 +166,30 @@ export function defineViteTests(
           },
         ],
       });
+
+      // The client init must run before the entry's imports evaluate, so a
+      // module that reads ENV at load time already gets missing-key errors.
+      // In the bundle, the init globals must come before that module's code.
+      const loadTimeInitOrder = {
+        description: 'client init runs before modules imported by the entry',
+        fileGlob: 'dist/assets/*.js',
+        shouldMatch: [/__varlockThrowOnMissingKeys=[\s\S]*LOAD_TIME_MISSING_KEY/],
+      };
+      for (const [entryLabel, viteConfig] of [
+        ['HTML entry', 'vite-configs/vite.config.ts'],
+        ['JS entry', 'vite-configs/vite.config.js-input.ts'],
+      ]) {
+        viteEnv.describeScenario(`client init runs before entry imports (${entryLabel})`, {
+          command: 'vite build',
+          templateFiles: {
+            'vite.config.ts': viteConfig,
+            'index.html': 'html/basic.html',
+            'src/main.ts': 'pages/load-time-env-page.ts',
+            'src/load-time-env.ts': 'pages/load-time-env-module.ts',
+          },
+          fileAssertions: [loadTimeInitOrder],
+        });
+      }
     });
 
     // ---- HTML constant replacement ----

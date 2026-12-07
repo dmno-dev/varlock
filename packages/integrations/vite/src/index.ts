@@ -561,11 +561,13 @@ export function buildVarlockSsrInitCode(opts: VarlockSsrInitCodeOptions = {}): s
 // is loosely typed, this is functionally equivalent.
 const VARLOCK_INIT_MODULE_ID = '\0varlock-ssr-init';
 /**
- * Client init for builds whose entry is an HTML file. The HTML module is the
- * rollup entry there (its scripts are only imported by it), so we import this
- * first from the HTML module, which runs it before any of the page's scripts.
+ * Client counterpart of the SSR init module, imported first from client entries
+ * (including HTML entries). Being a side-effect-only import with no deps of its
+ * own, it is evaluated before the entry's other imports, so modules that read
+ * `ENV` at load time already see the init globals.
  */
-const VARLOCK_CLIENT_INIT_MODULE_ID = '\0varlock-client-init';
+const VARLOCK_CLIENT_INIT_MODULE_SPECIFIER = 'virtual:varlock-client-init';
+const VARLOCK_CLIENT_INIT_MODULE_ID = `\0${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}`;
 
 /**
  * The statement in react-server-dom-*-server.*.development.js that installs React's dev-only
@@ -698,7 +700,8 @@ export function varlockVitePlugin(
     enforce: 'post',
 
     resolveId(id) {
-      if (id === VARLOCK_INIT_MODULE_ID || id === VARLOCK_CLIENT_INIT_MODULE_ID) return id;
+      if (id === VARLOCK_INIT_MODULE_ID) return id;
+      if (id === VARLOCK_CLIENT_INIT_MODULE_SPECIFIER) return VARLOCK_CLIENT_INIT_MODULE_ID;
     },
     load(id) {
       if (id === VARLOCK_INIT_MODULE_ID) {
@@ -706,8 +709,8 @@ export function varlockVitePlugin(
         return buildInitModuleCode(this.environment?.name);
       }
       if (id === VARLOCK_CLIENT_INIT_MODULE_ID) {
-        // only imported from HTML entries during builds, so never dev
-        return buildClientInitCode(false).join('\n');
+        const isDevEnv = this.environment ? this.environment.mode === 'dev' : isDevCommand;
+        return buildClientInitCode(isDevEnv).join('\n');
       }
     },
 
@@ -887,6 +890,7 @@ See https://varlock.dev/integrations/vite/ for more details.
       // the entry and the scripts it loads are not, so none of them passes the
       // check above. Vite turns the HTML into a JS module that imports those
       // scripts, so import the client init from it, ahead of everything else.
+      // (In dev the HTML is never transformed; the first-module check covers it.)
       if (!isEntry && !isDevEnv && !options?.ssr && fileExt === 'html') {
         let isHtmlEntry = false;
         try {
@@ -897,7 +901,7 @@ See https://varlock.dev/integrations/vite/ for more details.
         if (isHtmlEntry) {
           debug(`detected html entry: ${id}`);
           magicString ||= new MagicString(code);
-          magicString.prepend(`import '${VARLOCK_CLIENT_INIT_MODULE_ID}';\n`);
+          magicString.prepend(`import '${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}';\n`);
         }
       }
 
@@ -936,8 +940,10 @@ See https://varlock.dev/integrations/vite/ for more details.
           // initVarlockEnv() runs before any user modules.
           injectCode.push(`import '${VARLOCK_INIT_MODULE_ID}';`);
         } else {
-          // Client entry
-          injectCode.push(...buildClientInitCode(isDevEnv));
+          // Client entry: same approach as SSR. Setting the globals inline at
+          // the top of the entry would run them only after all of the entry's
+          // imports have evaluated, too late for modules reading ENV on load.
+          injectCode.push(`import '${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}';`);
         }
 
         injectCode.push('// -------- ');
