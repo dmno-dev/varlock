@@ -3,11 +3,12 @@ import {
   mkdir, mkdtemp, readFile, rm, writeFile,
 } from 'node:fs/promises';
 import http from 'node:http';
+import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Transform } from 'node:stream';
+import { type Readable, Transform } from 'node:stream';
 import tls from 'node:tls';
 import { URL } from 'node:url';
 
@@ -175,6 +176,64 @@ type HostInfo = { host: string, port: number };
 
 type HeaderTransformFn = (value: string, name: string) => string;
 
+/** A response to the child: HTTP/1.1, or one HTTP/2 stream via the compat API. */
+type ClientResponse = http.ServerResponse | http2.Http2ServerResponse;
+
+/** `writeHead` on either response type (their overload sets don't unify in TS). */
+function writeClientHead(res: ClientResponse, code: number, headers: http.OutgoingHttpHeaders): void {
+  (res as http.ServerResponse).writeHead(code, headers);
+}
+
+function isHttp2Response(res: ClientResponse): res is http2.Http2ServerResponse {
+  return 'stream' in res && !!(res as http2.Http2ServerResponse).stream;
+}
+
+/**
+ * Connection-specific headers: meaningful only on the HTTP/1.1 hop they arrived
+ * on, never forwarded across a hop, and forbidden outright in HTTP/2 (RFC 9113
+ * 8.2.2; Node throws if one is written). `te` is the one exception HTTP/2 allows,
+ * and only with the value `trailers` (gRPC sends it), so it is handled separately.
+ */
+const CONNECTION_SPECIFIC_HEADERS = ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'http2-settings'];
+
+function withoutConnectionSpecificHeaders<T extends Record<string, unknown>>(headers: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (CONNECTION_SPECIFIC_HEADERS.includes(lower)) continue;
+    if (lower === 'te' && String(value).trim().toLowerCase() !== 'trailers') continue;
+    out[name] = value;
+  }
+  return out as T;
+}
+
+/**
+ * HTTP/2 pseudo-headers (`:method`, `:path`, `:authority`, `:scheme`, `:status`)
+ * describe the request line, not header fields. They must never reach the
+ * substitution surface: `:path` would be scanned as a header AND as the path,
+ * double-counting a placeholder (and letting the `header` target swap a secret
+ * into the path).
+ */
+function withoutPseudoHeaders(headers: http.IncomingHttpHeaders): http.IncomingHttpHeaders {
+  const out: http.IncomingHttpHeaders = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!name.startsWith(':')) out[name] = value;
+  }
+  return out;
+}
+
+/**
+ * ALPN for the per-host MITM servers. HTTP/1.1 is preferred whenever the client
+ * offers it, so every client that worked before keeps the proven HTTP/1.1 path;
+ * only a client that offers h2 and nothing else (gRPC) gets HTTP/2. Returning
+ * undefined (no shared protocol) rejects the handshake with a TLS alert.
+ */
+function selectMitmAlpn({ protocols }: { protocols: Array<string> }): string | undefined {
+  if (protocols.includes('http/1.1')) return 'http/1.1';
+  if (protocols.includes('h2')) return 'h2';
+  return undefined;
+}
+
 function parseHostPort(value: string): HostInfo | null {
   // Parse via URL so bracketed IPv6 literals (`[::1]:443`) are handled — a plain
   // `split(':')` mangles them. The hostname comes back bracketed for IPv6; strip
@@ -213,7 +272,21 @@ function hostMatchesProxyRules(host: string, rules: Array<ProxyRule>): boolean {
  * connections — the secret only ever reaches an address already proven to hold a
  * valid cert for the rule host.
  */
-function verifyUpstreamIdentity(host: string, port: number): Promise<{ address: string }> {
+function verifyUpstreamIdentity(
+  host: string,
+  port: number,
+  opts?: {
+    /** ALPN offered upstream. Default `['http/1.1']`. */
+    alpn?: Array<string>;
+    /**
+     * Hand the verified socket back instead of closing it, so the secret-bearing
+     * request is written on the exact connection whose identity was proven (the
+     * WebSocket and HTTP/2 paths do this; the HTTP/1.1 path pins the IP instead,
+     * because Bun's https client won't accept a handed-in socket).
+     */
+    keepSocket?: boolean;
+  },
+): Promise<{ address: string; socket?: tls.TLSSocket }> {
   return new Promise((resolve, reject) => {
     // SNI for DNS names; omitted for IP literals (setting `servername` to an IP
     // throws). Identity is verified against `host` either way below.
@@ -223,7 +296,7 @@ function verifyUpstreamIdentity(host: string, port: number): Promise<{ address: 
       port,
       ...(servername ? { servername } : {}),
       rejectUnauthorized: true,
-      ALPNProtocols: ['http/1.1'],
+      ALPNProtocols: opts?.alpn ?? ['http/1.1'],
       // Default trust store (system roots + NODE_EXTRA_CA_CERTS), but also honor
       // any process-global CAs the user configured on the https agent (e.g. a
       // corporate root) so we trust the same upstreams the rest of their stack
@@ -251,11 +324,16 @@ function verifyUpstreamIdentity(host: string, port: number): Promise<{ address: 
         return;
       }
       const address = socket.remoteAddress;
-      socket.destroy();
       if (!address) {
+        socket.destroy();
         reject(new Error('verified upstream has no remote address'));
         return;
       }
+      if (opts?.keepSocket) {
+        resolve({ address, socket });
+        return;
+      }
+      socket.destroy();
       resolve({ address });
     });
   });
@@ -822,12 +900,29 @@ function toByteStringItems(managedItems: Array<ProxyManagedItem>): Array<ProxyMa
  * CONNECT tunnel, so we write a best-effort response and destroy the socket. The
  * absolute-form (plain http) path ends the response normally.
  */
+/** Upper bound on waiting for a blocked response to flush before tearing the tunnel down. */
+const BLOCKED_RESPONSE_TEARDOWN_MS = 1000;
+
 function respondBlocked(
-  res: http.ServerResponse,
+  res: ClientResponse,
   code: number,
   message: string,
   teardown: boolean,
 ): void {
+  // An HTTP/2 response is one stream on a shared session: connection-level
+  // headers are illegal there (writing one throws), and destroying the socket
+  // would kill every other stream on the session. Close just this stream.
+  if (isHttp2Response(res)) {
+    if (!res.headersSent) {
+      try {
+        res.writeHead(code, { 'content-type': 'text/plain' });
+        res.end(message);
+      } catch { /* stream may already be gone */ }
+    } else {
+      res.stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+    }
+    return;
+  }
   if (!res.headersSent) {
     try {
       if (teardown) {
@@ -842,8 +937,19 @@ function respondBlocked(
       res.end();
     } catch { /* ignore */ }
   }
-  if (teardown) res.socket?.destroy();
+  if (teardown) {
+    // End (flush, then FIN) rather than destroy: Bun's HTTP/1.1 handling inside
+    // the HTTP/2-capable MITM server drops a body still in flight when the socket
+    // is destroyed right after end(), and reports writableFinished before the
+    // bytes are out, so it can't be waited on. The timer covers a client that
+    // never reads.
+    const socket = res.socket;
+    if (!socket) return;
+    socket.end();
+    setTimeout(() => socket.destroy(), BLOCKED_RESPONSE_TEARDOWN_MS).unref();
+  }
 }
+
 
 /** Constant-time token comparison (length leak is fine; the token is a uuid, not a password). */
 function tokenMatches(provided: unknown, expected: string): boolean {
@@ -915,6 +1021,48 @@ type ProxiedRequestTransport = {
   upstreamHostHeader?: string;
   /** Deny/approval/error responses tear the socket down (MITM tunnel) rather than ending normally. */
   tunnelTeardown: boolean;
+};
+
+/** Writes a fail-closed response in whatever shape the transport needs. */
+type BlockRespond = (code: number, message: string, teardown: boolean) => void;
+
+/** Non-default wire protocol a request arrived on, recorded in the audit log. */
+type ProxyWireProtocol = 'websocket' | 'http2';
+
+type PrepareOptions = {
+  /** Request header fields (lower-cased names; never HTTP/2 pseudo-headers). */
+  headers: http.IncomingHttpHeaders;
+  readBody: () => Promise<Buffer>;
+  respond: BlockRespond;
+  protocol?: ProxyWireProtocol;
+  /** The body may be piped upstream unread when nothing in the request needs it. */
+  canStreamBody?: boolean;
+  /** ALPN offered on the upstream identity check. Default `['http/1.1']`. */
+  upstreamAlpn?: Array<string>;
+  /** Refuse (fail closed, before anything is sent) unless upstream negotiates this. */
+  requireAlpn?: string;
+  /** Keep the identity-verified upstream socket for the forwarder to write on. */
+  keepVerifiedSocket?: boolean;
+};
+
+/** Everything a forwarder needs once every policy decision has been made. */
+type PreparedUpstreamRequest = {
+  method: string;
+  /** Rewritten (substituted) path + query. */
+  path: string;
+  /** Final outbound headers (substituted, hop-by-hop stripped, transform applied). */
+  headers: Record<string, string | Array<string>>;
+  body: Buffer;
+  /** True when the forwarder must pipe the child's body upstream itself. */
+  streamBody: boolean;
+  port: number;
+  verifiedAddress?: string;
+  verifiedSocket?: tls.TLSSocket;
+  responseScrubItems: Array<ProxyManagedItem>;
+  shouldScrubResponse: boolean;
+  /** For re-checking a long-lived connection (WebSocket) against a reloaded policy. */
+  facts: RequestFacts;
+  injectedKeys: Array<string>;
 };
 
 function transformHeaders(
@@ -1070,9 +1218,17 @@ function createScrubbingTransform(
   });
 }
 
+/** An upstream response, from either an HTTP/1.1 `IncomingMessage` or an HTTP/2 stream. */
+type UpstreamResponse = {
+  statusCode: number | undefined;
+  /** Regular header fields only (no pseudo-headers), lower-cased names. */
+  headers: http.IncomingHttpHeaders;
+  body: Readable;
+};
+
 function forwardUpstreamResponseWithRedaction(
-  upstreamRes: http.IncomingMessage,
-  clientRes: http.ServerResponse,
+  upstreamRes: UpstreamResponse,
+  clientRes: ClientResponse,
   managedItems: Array<ProxyManagedItem>,
   shouldRedact: boolean,
   responseCtx?: { host: string; method: string; path: string; onResponse?: (info: ProxyResponseInfo) => void },
@@ -1092,9 +1248,13 @@ function forwardUpstreamResponseWithRedaction(
   };
   // Detect keys reflected in the (original) response headers, scrubbed regardless of body path.
   const headerKeys = shouldRedact ? detectScrubbedKeys(JSON.stringify(upstreamRes.headers), managedItems) : [];
-  const outgoingHeaders = shouldRedact
+  // An HTTP/2 child can't receive connection-level headers (Node throws). They
+  // only appear when the upstream hop was HTTP/1.1, and they describe that hop.
+  const clientIsHttp2 = isHttp2Response(clientRes);
+  const redactedHeaders = shouldRedact
     ? redactOutgoingHeaders(upstreamRes.headers, managedItems)
-    : { ...upstreamRes.headers };
+    : { ...upstreamRes.headers } as Record<string, string | Array<string>>;
+  const outgoingHeaders = clientIsHttp2 ? withoutConnectionSpecificHeaders(redactedHeaders) : redactedHeaders;
 
   // A 206 body is a byte range of a larger resource: rewriting it would change
   // its length while Content-Range still describes the original bytes, so the
@@ -1114,26 +1274,26 @@ function forwardUpstreamResponseWithRedaction(
       && isUncompressedResponse(upstreamRes.headers)
       && isTextLikeResponse(upstreamRes.headers);
 
-    clientRes.writeHead(statusCode, outgoingHeaders);
+    writeClientHead(clientRes, statusCode, outgoingHeaders);
     if (canScrubStream) {
       const matched = new Set(headerKeys);
       const transform = createScrubbingTransform(managedItems, matched);
       transform.on('end', () => report(matched, true));
-      upstreamRes.pipe(transform).pipe(clientRes);
+      upstreamRes.body.pipe(transform).pipe(clientRes);
     } else {
       // Passthrough (compressed/binary/partial/unscanned body) — only header reflection is visible.
       report(headerKeys, false);
-      upstreamRes.pipe(clientRes);
+      upstreamRes.body.pipe(clientRes);
     }
     return;
   }
 
   const chunks: Array<Buffer> = [];
-  upstreamRes.on('data', (chunk: Buffer | string) => {
+  upstreamRes.body.on('data', (chunk: Buffer | string) => {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   });
 
-  upstreamRes.on('end', () => {
+  upstreamRes.body.on('end', () => {
     const byteItems = toByteStringItems(managedItems);
     const originalBody = Buffer.concat(chunks).toString('latin1');
     const bodyKeys = detectScrubbedKeys(originalBody, byteItems);
@@ -1142,11 +1302,7 @@ function forwardUpstreamResponseWithRedaction(
     // Fail-safe (Invariant #6): if a real value somehow survived scrubbing, do
     // NOT forward it — fail closed rather than leak a secret to the child.
     if (findRealLeak(redactedBody, byteItems)) {
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(502, { 'content-type': 'text/plain', connection: 'close' });
-      }
-      clientRes.end('Response withheld: a sensitive value could not be redacted');
-      clientRes.socket?.destroy();
+      respondBlocked(clientRes, 502, 'Response withheld: a sensitive value could not be redacted', true);
       return;
     }
 
@@ -1162,18 +1318,107 @@ function forwardUpstreamResponseWithRedaction(
       delete headersForWrite.etag;
     }
 
-    clientRes.writeHead(statusCode, headersForWrite);
+    writeClientHead(clientRes, statusCode, headersForWrite);
     clientRes.end(redactedBuffer);
     report([...headerKeys, ...bodyKeys], false);
   });
 
-  upstreamRes.on('error', () => {
+  upstreamRes.body.on('error', () => {
     if (!clientRes.headersSent) clientRes.statusCode = 502;
     clientRes.end('Upstream proxy error');
   });
 }
 
-async function readBody(req: http.IncomingMessage): Promise<Buffer> {
+/** Cap on an upstream's WebSocket handshake response head. */
+const MAX_UPGRADE_RESPONSE_HEAD_BYTES = 64 * 1024;
+/** Cap on the body of a refused handshake (a 401/426 page) that gets scrubbed and forwarded. */
+const MAX_UPGRADE_REJECTION_BODY_BYTES = 1024 * 1024;
+const UPGRADE_HEAD_TIMEOUT_MS = 30_000;
+const UPGRADE_REJECTION_BODY_TIMEOUT_MS = 10_000;
+
+/** Fail-closed response written straight onto a raw (upgrade) socket. */
+function respondRawBlocked(socket: net.Socket, code: number, message: string): void {
+  if (socket.destroyed) return;
+  const body = Buffer.from(message, 'utf8');
+  try {
+    socket.end(Buffer.concat([
+      Buffer.from(`HTTP/1.1 ${code} ${http.STATUS_CODES[code] ?? 'Error'}\r\ncontent-type: text/plain\r\ncontent-length: ${body.byteLength}\r\nconnection: close\r\n\r\n`, 'latin1'),
+      body,
+    ]));
+  } catch { /* socket already gone */ }
+  socket.destroySoon();
+}
+
+/** Parse an HTTP/1.x response head (status line + header lines, no trailing CRLFCRLF). */
+export function parseRawResponseHead(headText: string): {
+  statusLine: string;
+  statusCode: number;
+  headers: Array<[string, string]>;
+} | undefined {
+  const [statusLine, ...lines] = headText.split('\r\n');
+  const match = /^HTTP\/1\.[01] (\d{3})(?: .*)?$/.exec(statusLine ?? '');
+  if (!statusLine || !match) return undefined;
+  const headers: Array<[string, string]> = [];
+  for (const line of lines) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) return undefined;
+    headers.push([line.slice(0, colon).trim(), line.slice(colon + 1).trim()]);
+  }
+  return { statusLine, statusCode: Number(match[1]), headers };
+}
+
+/**
+ * Read the body of a refused WebSocket handshake so it can be scrubbed: exactly
+ * `content-length` bytes, or until the upstream closes, capped. Calls back with
+ * undefined when the body can't be bounded (chunked, too large, too slow), in
+ * which case it is withheld rather than forwarded unscanned.
+ */
+function readUpgradeRejectionBody(
+  upstream: tls.TLSSocket,
+  already: Buffer,
+  headers: Array<[string, string]>,
+  cb: (body: Buffer | undefined) => void,
+): void {
+  const header = (name: string) => headers.find(([n]) => n.toLowerCase() === name)?.[1];
+  if (header('transfer-encoding') !== undefined) {
+    cb(undefined);
+    return;
+  }
+  const lengthRaw = header('content-length');
+  const expected = lengthRaw === undefined ? undefined : Number(lengthRaw);
+  const unbounded = expected !== undefined
+    && (!Number.isFinite(expected) || expected < 0 || expected > MAX_UPGRADE_REJECTION_BODY_BYTES);
+  if (unbounded) {
+    cb(undefined);
+    return;
+  }
+  let body = already;
+  let settled = false;
+  const timerRef: { timer?: ReturnType<typeof setTimeout> } = {};
+  const finish = (result: Buffer | undefined) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timerRef.timer);
+    upstream.removeAllListeners('data');
+    cb(result);
+  };
+  timerRef.timer = setTimeout(() => finish(undefined), UPGRADE_REJECTION_BODY_TIMEOUT_MS);
+  const check = () => {
+    if (expected !== undefined && body.length >= expected) finish(body.subarray(0, expected));
+    else if (body.length > MAX_UPGRADE_REJECTION_BODY_BYTES) finish(undefined);
+  };
+  check();
+  if (settled) return;
+  upstream.on('data', (chunk: Buffer) => {
+    body = Buffer.concat([body, chunk]);
+    check();
+  });
+  // Without a length the body runs to close; with one, an early close is a truncation.
+  upstream.once('end', () => finish(expected === undefined ? body : undefined));
+  upstream.once('error', () => finish(undefined));
+}
+
+async function readBody(req: Readable): Promise<Buffer> {
   const chunks: Array<Buffer> = [];
   for await (const chunk of req) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -1319,20 +1564,18 @@ export async function startLocalProxyRuntime({
     } catch { /* client went away */ }
   };
 
-  // Shared request pipeline for both transports (MITM tunnel + absolute-form http):
-  // egress gate → per-call policy (block) → cleartext guard → approval gate →
-  // scrub+inject → forward upstream (verified identity) → scrub response. Every
-  // failure path fails closed via respondBlocked.
-  const processProxiedRequest = async (
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
+  // Shared request pipeline for every transport (MITM tunnel over HTTP/1.1 or
+  // HTTP/2, WebSocket upgrades, absolute-form http): egress gate -> per-call
+  // policy (block) -> cleartext guard -> approval gate -> scrub+inject -> verify
+  // upstream identity -> transform. Returns everything a forwarder needs to send
+  // the request upstream, or undefined after it has already responded (blocked).
+  // Every failure path fails closed via `opts.respond`. The forwarders below only
+  // move bytes; no policy decision is made after this returns.
+  const prepareProxiedRequest = async (
     t: ProxiedRequestTransport,
-  ) => {
-    if (normalizeHost(t.host) === VARLOCK_INTERNAL_HOST) {
-      handleInternalRequest(req, res, t);
-      return;
-    }
-
+    opts: PrepareOptions,
+  ): Promise<PreparedUpstreamRequest | undefined> => {
+    const { headers, respond } = opts;
     // Snapshot the hot-swappable policy for this request. `reconfigure()` can
     // replace these bindings while the request is in flight (body read,
     // approval gate, upstream verification are all awaits), and a request must
@@ -1348,7 +1591,11 @@ export async function startLocalProxyRuntime({
     };
 
     const baseActivity = {
-      host: t.host, method: t.method, path: t.pathOnly, url: t.requestTarget,
+      host: t.host,
+      method: t.method,
+      path: t.pathOnly,
+      url: t.requestTarget,
+      ...(opts.protocol ? { protocol: opts.protocol } : {}),
     };
 
     const shouldRewrite = hostMatchesProxyRules(t.host, rules);
@@ -1357,7 +1604,7 @@ export async function startLocalProxyRuntime({
       onActivity?.({
         ...baseActivity, matched: shouldRewrite, blocked: true, decision: 'blocked-egress',
       });
-      respondBlocked(res, 403, `Blocked by the varlock credential proxy: ${t.host} is not allowed by your egress policy (strict mode only permits hosts with a matching @proxy rule). Add a @proxy rule for this host, or use permissive egress, to allow it.`, false);
+      respond(403, `Blocked by the varlock credential proxy: ${t.host} is not allowed by your egress policy (strict mode only permits hosts with a matching @proxy rule). Add a @proxy rule for this host, or use permissive egress, to allow it.`, false);
       return;
     }
 
@@ -1379,7 +1626,7 @@ export async function startLocalProxyRuntime({
           + 'The host has a @proxy rule, but none matches this method and path, and egress is strict. '
           + 'Add a matching (or broader) @proxy rule, or use permissive egress.'
         : `Blocked by the varlock credential proxy: a @proxy block rule denies ${t.method} ${t.host}${t.pathOnly}.`;
-      respondBlocked(res, 403, message, t.tunnelTeardown);
+      respond(403, message, t.tunnelTeardown);
       return;
     }
 
@@ -1399,7 +1646,7 @@ export async function startLocalProxyRuntime({
       onActivity?.({
         ...baseActivity, ...ruleId, matched, blocked: true, decision: 'blocked-transform',
       });
-      respondBlocked(res, status, `Blocked by the varlock credential proxy: ${message}`, t.tunnelTeardown);
+      respond(status, `Blocked by the varlock credential proxy: ${message}`, t.tunnelTeardown);
     };
 
     // Request transform in scope for this request: contributed by
@@ -1450,13 +1697,23 @@ export async function startLocalProxyRuntime({
       onActivity?.({
         ...baseActivity, ...ruleId, matched: true, blocked: true, decision: 'blocked-cleartext',
       });
-      respondBlocked(res, 403, `Blocked by the varlock credential proxy: refusing to ${activeTransform && !hostItems.length ? 'apply a request transform over' : 'inject a secret into'} a cleartext (non-TLS) connection to ${t.host}.`, false);
+      respond(403, `Blocked by the varlock credential proxy: refusing to ${activeTransform && !hostItems.length ? 'apply a request transform over' : 'inject a secret into'} a cleartext (non-TLS) connection to ${t.host}.`, false);
       return;
     }
 
-    const body = await readBody(req);
+    // A streamed body (HTTP/2, e.g. a client-streaming gRPC call) is piped
+    // upstream unread, so only stream when nothing in this request needs the
+    // whole body: no body substitution target, no transform (a signature may
+    // cover the body), and no approval gate (`each=request` commits to the body).
+    // The guards below then see an empty body, so a placeholder inside a streamed
+    // body is forwarded unsubstituted (inert), never swapped for a real value.
+    const streamBody = !!opts.canStreamBody
+      && !activeTransform
+      && policyDecision?.verdict !== 'require-approval'
+      && !hostItems.some((item) => item.targets.some((target) => target.location === 'body'));
+    const body = streamBody ? Buffer.alloc(0) : await opts.readBody();
     const bodyText = body.toString('utf8');
-    const scanParts = [t.requestTarget, JSON.stringify(req.headers), bodyText];
+    const scanParts = [t.requestTarget, JSON.stringify(headers), bodyText];
 
     // A consumed transform credential never travels - anywhere it is not ALSO
     // legitimately injectable. Its placeholder appearing in a request it is not
@@ -1490,7 +1747,7 @@ export async function startLocalProxyRuntime({
       onActivity?.({
         ...baseActivity, ...ruleId, matched: shouldRewrite, blocked: true, decision: 'blocked-uninjected',
       });
-      respondBlocked(res, 403, `Blocked by the varlock credential proxy: this request to ${t.host}${t.pathOnly} carries the placeholder for ${leaked.key}, `
+      respond(403, `Blocked by the varlock credential proxy: this request to ${t.host}${t.pathOnly} carries the placeholder for ${leaked.key}, `
         + 'but no @proxy rule injects it here — the real value was not substituted and the request would fail upstream. '
         + 'Add or broaden a @proxy rule so it matches this request (host + path + method).', t.tunnelTeardown);
       return;
@@ -1509,13 +1766,13 @@ export async function startLocalProxyRuntime({
     let skippedPlaceholders: Array<{ key: string; locations: Array<string> }> = [];
     if (shouldRewrite && hostItems.length > 0) {
       const guardReq: SubstitutionGuardRequest = {
-        headers: Object.entries(req.headers).map(([name, value]) => ({
+        headers: Object.entries(headers).map(([name, value]) => ({
           name: name.toLowerCase(),
           value: Array.isArray(value) ? value.join('\n') : String(value ?? ''),
         })),
         requestTarget: t.requestTarget,
         body: bodyText,
-        contentType: getHeaderValue(req.headers, 'content-type'),
+        contentType: getHeaderValue(headers, 'content-type'),
       };
       // Pass every managed placeholder, not just the injected ones, so the guard
       // attributes occurrences exactly as the substitution below will.
@@ -1533,7 +1790,7 @@ export async function startLocalProxyRuntime({
           : `Blocked by the varlock credential proxy: ${violation.item.key}'s placeholder appears ${violation.count} times at the same substitution target (${violation.target}) in this request, but each target may be substituted only once. `
             + 'A valid request uses the secret once per place it belongs; an extra copy at the same target can exfiltrate it, and the proxy cannot tell which copy is the real use. '
             + `If this API genuinely carries it in more than one place, name each one so each gets its own substitution: ${substituteInExample(violation.item.targets, '<the-other-place>')}.`;
-        respondBlocked(res, 403, message, t.tunnelTeardown);
+        respond(403, message, t.tunnelTeardown);
         return;
       }
       injectedKeys = guardResult.injectedKeys;
@@ -1558,7 +1815,7 @@ export async function startLocalProxyRuntime({
         onActivity?.({
           ...baseActivity, ...ruleId, matched: true, blocked: true, decision: 'approval-denied',
         });
-        respondBlocked(res, 403, `Blocked by the varlock credential proxy: this request to ${t.host} required approval and it was not granted.`, t.tunnelTeardown);
+        respond(403, `Blocked by the varlock credential proxy: this request to ${t.host} required approval and it was not granted.`, t.tunnelTeardown);
         return;
       }
     }
@@ -1603,7 +1860,7 @@ export async function startLocalProxyRuntime({
         onActivity?.({
           ...baseActivity, ...ruleId, matched: true, blocked: true, decision: 'blocked-location',
         });
-        respondBlocked(res, 502, `Blocked by the varlock credential proxy: substituting ${pathKeys.join(', ') || 'a managed item'} into the URL path would change the path's structure (the value contains a path separator, dot segment, query or fragment marker, ";", or a character that needs encoding). `
+        respond(502, `Blocked by the varlock credential proxy: substituting ${pathKeys.join(', ') || 'a managed item'} into the URL path would change the path's structure (the value contains a path separator, dot segment, query or fragment marker, ";", or a character that needs encoding). `
           + 'A value carried in the path must be URL-safe; encode it, or substitute it somewhere else.', t.tunnelTeardown);
         return;
       }
@@ -1643,7 +1900,7 @@ export async function startLocalProxyRuntime({
     );
 
     const upstreamHeaders = transformHeaders(
-      req.headers,
+      headers,
       shouldRewrite
         ? (value, name) => substitutePlaceholdersInSurface(
           value,
@@ -1673,103 +1930,150 @@ export async function startLocalProxyRuntime({
     // DNS-poison/rebind. Cleartext (http) upstreams never carry an injected secret
     // — the cleartext guard above fails closed when hostItems.length > 0 && !isHttps.
     let verifiedAddress: string | undefined;
+    let verifiedSocket: tls.TLSSocket | undefined;
     if (t.isHttps) {
       try {
-        ({ address: verifiedAddress } = await verifyUpstreamIdentity(t.host, upstreamPort));
+        ({ address: verifiedAddress, socket: verifiedSocket } = await verifyUpstreamIdentity(t.host, upstreamPort, {
+          alpn: opts.upstreamAlpn,
+          keepSocket: opts.keepVerifiedSocket,
+        }));
       } catch {
         // Fail closed: the upstream identity could not be verified, so the secret
         // was never transmitted.
-        respondBlocked(res, 502, 'Upstream request failed', t.tunnelTeardown);
+        respond(502, 'Upstream request failed', t.tunnelTeardown);
         return;
       }
     }
-
-    // Request transforms (`transform=`): compute the credential over the FINAL
-    // outbound request - after placeholder substitution, so it covers exactly the
-    // bytes written upstream - and after identity verification, so the timestamp
-    // is as fresh as possible when the request is dialed. The child may have set
-    // these headers itself (an SDK signing with placeholder creds produces a
-    // garbage signature); ours overwrite them, mirroring how iron-style proxies
-    // strip inbound placeholder signatures before re-signing.
-    if (activeTransform) {
-      const schemeDef = transformSchemes[activeTransform.scheme];
-      if (!schemeDef) {
-        blockTransform(502, `cannot apply the transform - scheme "${activeTransform.scheme}" is not registered with this proxy (is its plugin loaded?).`);
+    // From here on a kept socket is ours to close on every early return; it is
+    // only handed to the forwarder on success.
+    let handedOff = false;
+    try {
+      if (opts.requireAlpn && verifiedSocket && verifiedSocket.alpnProtocol !== opts.requireAlpn) {
+        onActivity?.({
+          ...baseActivity, ...ruleId, matched: shouldRewrite, blocked: true, decision: 'blocked-protocol',
+        });
+        respond(502, `Blocked by the varlock credential proxy: ${t.host} did not negotiate ${opts.requireAlpn === 'h2' ? 'HTTP/2' : opts.requireAlpn}, `
+        + `which this request needs end to end (the client spoke ${opts.requireAlpn === 'h2' ? 'HTTP/2 only' : opts.requireAlpn}). Nothing was sent upstream.`, t.tunnelTeardown);
         return;
       }
-      // Resolve the real values for the scheme's item-role options, driven by
-      // the option specs so a scheme's credential surface is declared once.
-      const optionSpecs = { ...PROXY_TRANSFORM_COMMON_OPTION_SPECS, ...schemeDef.options };
-      const credentials: Record<string, string> = {};
-      for (const [option, optionSpec] of Object.entries(optionSpecs)) {
-        const itemKey = proxyTransformItemRefName(optionSpec, activeTransform[option]);
-        if (itemKey === undefined) continue;
-        const managedItem = managedItems.find((item) => item.key === itemKey);
-        if (!managedItem) {
-          blockTransform(502, `cannot apply the transform - the transform credential ${itemKey} has no resolved value.`);
+
+      // Request transforms (`transform=`): compute the credential over the FINAL
+      // outbound request - after placeholder substitution, so it covers exactly the
+      // bytes written upstream - and after identity verification, so the timestamp
+      // is as fresh as possible when the request is dialed. The child may have set
+      // these headers itself (an SDK signing with placeholder creds produces a
+      // garbage signature); ours overwrite them, mirroring how iron-style proxies
+      // strip inbound placeholder signatures before re-signing.
+      if (activeTransform) {
+        const schemeDef = transformSchemes[activeTransform.scheme];
+        if (!schemeDef) {
+          blockTransform(502, `cannot apply the transform - scheme "${activeTransform.scheme}" is not registered with this proxy (is its plugin loaded?).`);
           return;
         }
-        credentials[option] = managedItem.realValue;
+        // Resolve the real values for the scheme's item-role options, driven by
+        // the option specs so a scheme's credential surface is declared once.
+        const optionSpecs = { ...PROXY_TRANSFORM_COMMON_OPTION_SPECS, ...schemeDef.options };
+        const credentials: Record<string, string> = {};
+        for (const [option, optionSpec] of Object.entries(optionSpecs)) {
+          const itemKey = proxyTransformItemRefName(optionSpec, activeTransform[option]);
+          if (itemKey === undefined) continue;
+          const managedItem = managedItems.find((item) => item.key === itemKey);
+          if (!managedItem) {
+            blockTransform(502, `cannot apply the transform - the transform credential ${itemKey} has no resolved value.`);
+            return;
+          }
+          credentials[option] = managedItem.realValue;
+        }
+
+        const rewrittenQueryStart = rewrittenPath.indexOf('?');
+        // Schemes that cover headers see the final outbound set (multi-value
+        // headers pre-joined with `,`, their canonical form).
+        const flatHeaders: Record<string, string> = {};
+        for (const [name, value] of Object.entries(upstreamHeaders)) {
+          flatHeaders[name] = Array.isArray(value) ? value.join(',') : value;
+        }
+        let transformResult: ProxyTransformResult;
+        try {
+          transformResult = await schemeDef.apply(activeTransform, {
+            method: t.method.toUpperCase(),
+            host: t.host,
+            path: rewrittenQueryStart === -1 ? rewrittenPath : rewrittenPath.slice(0, rewrittenQueryStart),
+            query: rewrittenQueryStart === -1 ? '' : rewrittenPath.slice(rewrittenQueryStart + 1),
+            headers: flatHeaders,
+            body: rewrittenBody,
+            credentials,
+          }, Date.now());
+        } catch (err) {
+          transformResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+        if (!transformResult.ok) {
+          blockTransform(transformResult.status ?? 502, `cannot apply the transform - ${transformResult.error}.`);
+          return;
+        }
+        // headers keys are lowercased by the HTTP parser, so writing lowercase
+        // names replaces any child-sent value instead of duplicating the header.
+        for (const name of transformResult.removeHeaders ?? []) delete upstreamHeaders[name.toLowerCase()];
+        for (const [name, value] of Object.entries(transformResult.setHeaders)) {
+          upstreamHeaders[name.toLowerCase()] = value;
+        }
+        // A scheme's own reversible output (http-basic's base64 token): the raw
+        // credentials are already covered above, but their encoded form is a
+        // value only the scheme can produce.
+        for (const value of transformResult.scrubFromResponse ?? []) {
+          if (!value) continue;
+          responseScrubItems.push({
+            key: `${activeTransform.scheme} credential`,
+            placeholder: REDACTED_TRANSFORM_VALUE,
+            realValue: value,
+          });
+        }
       }
 
-      const rewrittenQueryStart = rewrittenPath.indexOf('?');
-      // Schemes that cover headers see the final outbound set (multi-value
-      // headers pre-joined with `,`, their canonical form).
-      const flatHeaders: Record<string, string> = {};
-      for (const [name, value] of Object.entries(upstreamHeaders)) {
-        flatHeaders[name] = Array.isArray(value) ? value.join(',') : value;
-      }
-      let transformResult: ProxyTransformResult;
-      try {
-        transformResult = await schemeDef.apply(activeTransform, {
-          method: t.method.toUpperCase(),
-          host: t.host,
-          path: rewrittenQueryStart === -1 ? rewrittenPath : rewrittenPath.slice(0, rewrittenQueryStart),
-          query: rewrittenQueryStart === -1 ? '' : rewrittenPath.slice(rewrittenQueryStart + 1),
-          headers: flatHeaders,
-          body: rewrittenBody,
-          credentials,
-        }, Date.now());
-      } catch (err) {
-        transformResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-      if (!transformResult.ok) {
-        blockTransform(transformResult.status ?? 502, `cannot apply the transform - ${transformResult.error}.`);
-        return;
-      }
-      // req.headers keys are lowercased by the HTTP parser, so writing lowercase
-      // names replaces any child-sent value instead of duplicating the header.
-      for (const name of transformResult.removeHeaders ?? []) delete upstreamHeaders[name.toLowerCase()];
-      for (const [name, value] of Object.entries(transformResult.setHeaders)) {
-        upstreamHeaders[name.toLowerCase()] = value;
-      }
-      // A scheme's own reversible output (http-basic's base64 token): the raw
-      // credentials are already covered above, but their encoded form is a
-      // value only the scheme can produce.
-      for (const value of transformResult.scrubFromResponse ?? []) {
-        if (!value) continue;
-        responseScrubItems.push({
-          key: `${activeTransform.scheme} credential`,
-          placeholder: REDACTED_TRANSFORM_VALUE,
-          realValue: value,
-        });
-      }
+      // The success audit entry is recorded only after the transform succeeded - a
+      // transform failure must not leave behind an `allow, transformedWith` record for a
+      // request that never reached the upstream.
+      onActivity?.({
+        ...baseActivity,
+        ...ruleId,
+        matched: shouldRewrite,
+        blocked: false,
+        decision: policyDecision?.verdict === 'require-approval' ? 'approval-granted' : 'allow',
+        ...(injectedKeys.length ? { injectedKeys } : {}),
+        ...(skippedPlaceholders.length ? { skippedPlaceholders } : {}),
+        ...(activeTransform ? { transformedWith: activeTransform.scheme } : {}),
+      });
+
+      handedOff = true;
+      return {
+        method: t.method,
+        path: rewrittenPath,
+        headers: upstreamHeaders,
+        body: rewrittenBody,
+        streamBody,
+        port: upstreamPort,
+        verifiedAddress,
+        verifiedSocket,
+        responseScrubItems,
+        shouldScrubResponse: shouldRewrite || responseScrubItems.length > 0,
+        facts,
+        injectedKeys,
+      };
+    } finally {
+      if (!handedOff) verifiedSocket?.destroy();
     }
+  };
 
-    // The success audit entry is recorded only after the transform succeeded - a
-    // transform failure must not leave behind an `allow, transformedWith` record for a
-    // request that never reached the upstream.
-    onActivity?.({
-      ...baseActivity,
-      ...ruleId,
-      matched: shouldRewrite,
-      blocked: false,
-      decision: policyDecision?.verdict === 'require-approval' ? 'approval-granted' : 'allow',
-      ...(injectedKeys.length ? { injectedKeys } : {}),
-      ...(skippedPlaceholders.length ? { skippedPlaceholders } : {}),
-      ...(activeTransform ? { transformedWith: activeTransform.scheme } : {}),
-    });
+  const responseCtx = (t: ProxiedRequestTransport) => ({
+    host: t.host, method: t.method, path: t.pathOnly, onResponse,
+  });
 
+  // HTTP/1.1 upstream, for HTTP/1.1 children (the MITM tunnel and absolute-form
+  // plain http).
+  const forwardHttp1 = (prepared: PreparedUpstreamRequest, res: ClientResponse, t: ProxiedRequestTransport) => {
+    // `upgrade` is hop-by-hop: a real upgrade (with `Connection: Upgrade`) takes
+    // the WebSocket path, so one arriving here is a stray that must not be
+    // forwarded without the `Connection` header that would give it meaning.
+    delete prepared.headers.upgrade;
     // For DNS-name hosts, send SNI for (and re-check identity against) the rule
     // host even though we dial the pinned IP. For IP-literal hosts there is no SNI.
     const sni = t.isHttps && !net.isIP(t.host) ? t.host : undefined;
@@ -1778,11 +2082,11 @@ export async function startLocalProxyRuntime({
       protocol: t.isHttps ? 'https:' : 'http:',
       // Pin to the verified peer IP (https) so the request can't be re-resolved to
       // a different host between verification and send.
-      hostname: verifiedAddress ?? t.host,
-      port: upstreamPort,
-      method: req.method,
-      path: rewrittenPath,
-      headers: upstreamHeaders,
+      hostname: prepared.verifiedAddress ?? t.host,
+      port: prepared.port,
+      method: prepared.method,
+      path: prepared.path,
+      headers: prepared.headers,
       ...(t.isHttps
         ? {
           ...(sni ? { servername: sni } : {}),
@@ -1790,19 +2094,19 @@ export async function startLocalProxyRuntime({
           // Defense-in-depth: re-check the cert identity against the rule host
           // (not the pinned IP we dialed). Redundant given the pinned-IP proof,
           // but cheap. (Some runtimes ignore this; the pinned-IP proof is the
-          // real guarantee — see verifyUpstreamIdentity.)
+          // real guarantee - see verifyUpstreamIdentity.)
           checkServerIdentity: (_sni: string, cert: tls.PeerCertificate) => tls.checkServerIdentity(t.host, cert),
           ca: https.globalAgent.options.ca,
         }
         : {}),
     }, (upstreamRes) => {
-      const shouldScrubResponse = shouldRewrite || responseScrubItems.length > 0;
-      forwardUpstreamResponseWithRedaction(upstreamRes, res, responseScrubItems, shouldScrubResponse, {
-        host: t.host,
-        method: t.method,
-        path: t.pathOnly,
-        onResponse,
-      });
+      forwardUpstreamResponseWithRedaction(
+        { statusCode: upstreamRes.statusCode, headers: upstreamRes.headers, body: upstreamRes },
+        res,
+        prepared.responseScrubItems,
+        prepared.shouldScrubResponse,
+        responseCtx(t),
+      );
     });
 
     upstreamReq.on('error', () => {
@@ -1810,11 +2114,359 @@ export async function startLocalProxyRuntime({
       // failed), so the secret was never transmitted.
       respondBlocked(res, 502, 'Upstream request failed', t.tunnelTeardown);
     });
-    upstreamReq.end(rewrittenBody);
+    upstreamReq.end(prepared.body);
   };
 
-  const handleInterceptRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+  // Upstream HTTP/2 sessions opened for in-flight requests, closed by stop().
+  const upstreamHttp2Sessions = new Set<http2.ClientHttp2Session>();
+
+  // HTTP/2 upstream, for HTTP/2 children (gRPC). The request is written on the
+  // exact TLS connection whose identity verifyUpstreamIdentity proved (ALPN h2
+  // was required there), so there is no second dial to pin. One session per
+  // request keeps "a secret only travels on a connection verified for it" as
+  // simple as on the HTTP/1.1 path.
+  const forwardHttp2 = (
+    prepared: PreparedUpstreamRequest,
+    req: http2.Http2ServerRequest,
+    res: http2.Http2ServerResponse,
+    t: ProxiedRequestTransport,
+  ) => {
+    const socket = prepared.verifiedSocket;
+    if (!socket) {
+      respondBlocked(res, 502, 'Upstream request failed', t.tunnelTeardown);
+      return;
+    }
+    const rawAuthority = req.headers[':authority'];
+    const authority = typeof rawAuthority === 'string' ? rawAuthority : `${t.host}:${prepared.port}`;
+    const session = http2.connect(`https://${authority}`, { createConnection: () => socket });
+    upstreamHttp2Sessions.add(session);
+    const closeSession = () => {
+      upstreamHttp2Sessions.delete(session);
+      if (!session.destroyed) session.close();
+    };
+    session.on('error', () => {
+      respondBlocked(res, 502, 'Upstream request failed', t.tunnelTeardown);
+      upstreamHttp2Sessions.delete(session);
+      session.destroy();
+    });
+
+    const outHeaders: http2.OutgoingHttpHeaders = {
+      ...withoutConnectionSpecificHeaders(prepared.headers),
+      ':method': prepared.method,
+      ':path': prepared.path,
+      ':scheme': 'https',
+      ':authority': authority,
+    };
+    delete outHeaders.host;
+    const upstreamStream = session.request(outHeaders, { endStream: false });
+    upstreamStream.on('close', () => {
+      // Mirror an upstream reset onto the child's stream (gRPC cancellation and
+      // deadline semantics ride on RST_STREAM codes), then drop the session.
+      const code = upstreamStream.rstCode;
+      if (code && code !== http2.constants.NGHTTP2_NO_ERROR && !res.stream.closed) res.stream.close(code);
+      closeSession();
+    });
+    upstreamStream.on('error', () => {
+      respondBlocked(res, 502, 'Upstream request failed', t.tunnelTeardown);
+    });
+    // The child went away (or cancelled): cancel upstream rather than finishing a
+    // call nobody will read.
+    res.stream.on('close', () => {
+      if (!upstreamStream.closed) upstreamStream.close(res.stream.rstCode || http2.constants.NGHTTP2_CANCEL);
+    });
+
+    upstreamStream.on('response', (responseHeaders) => {
+      const statusCode = Number(responseHeaders[':status']) || 502;
+      // Trailers carry gRPC's status (`grpc-status`, `grpc-message`), so they
+      // are forwarded, scrubbed like headers. They arrive before the stream ends,
+      // so they are attached before the piped body ends the child's response.
+      upstreamStream.on('trailers', (trailers) => {
+        const regular = withoutPseudoHeaders(trailers as http.IncomingHttpHeaders);
+        const scrubbed = prepared.shouldScrubResponse
+          ? redactOutgoingHeaders(regular, prepared.responseScrubItems)
+          : regular;
+        try {
+          res.addTrailers(scrubbed as http.OutgoingHttpHeaders);
+        } catch { /* response already finished */ }
+      });
+      forwardUpstreamResponseWithRedaction(
+        {
+          statusCode,
+          headers: withoutPseudoHeaders(responseHeaders as http.IncomingHttpHeaders),
+          body: upstreamStream,
+        },
+        res,
+        prepared.responseScrubItems,
+        prepared.shouldScrubResponse,
+        responseCtx(t),
+      );
+    });
+
+    if (prepared.streamBody) {
+      req.pipe(upstreamStream);
+    } else {
+      upstreamStream.end(prepared.body);
+    }
+  };
+
+  // Entry point for MITM'd requests (HTTP/1.1 or HTTP/2) and absolute-form
+  // plain http.
+  const processProxiedRequest = async (
+    req: http.IncomingMessage | http2.Http2ServerRequest,
+    res: ClientResponse,
+    t: ProxiedRequestTransport,
+  ) => {
+    const isHttp2 = isHttp2Response(res);
+    if (normalizeHost(t.host) === VARLOCK_INTERNAL_HOST) {
+      if (isHttp2) {
+        respondBlocked(res, 404, 'varlock proxy: the internal endpoint speaks HTTP/1.1 only', true);
+      } else {
+        handleInternalRequest(req as http.IncomingMessage, res as http.ServerResponse, t);
+      }
+      return;
+    }
+    const prepared = await prepareProxiedRequest(t, {
+      headers: isHttp2 ? withoutPseudoHeaders(req.headers) : req.headers,
+      readBody: () => readBody(req),
+      respond: (code, message, teardown) => respondBlocked(res, code, message, teardown),
+      ...(isHttp2 ? {
+        protocol: 'http2' as const,
+        canStreamBody: true,
+        // Offer both upstream so a non-h2 upstream produces a clear error
+        // instead of a bare TLS alert; requireAlpn then refuses anything but h2.
+        upstreamAlpn: ['h2', 'http/1.1'],
+        requireAlpn: 'h2',
+        keepVerifiedSocket: true,
+      } : {}),
+    });
+    if (!prepared) return;
+    if (isHttp2) {
+      forwardHttp2(prepared, req as http2.Http2ServerRequest, res, t);
+    } else {
+      forwardHttp1(prepared, res, t);
+    }
+  };
+
+  // Spliced WebSocket connections, re-checked on every policy reload and closed
+  // by stop(). A WebSocket is authorized once, at its handshake, so without this a
+  // long-lived socket would outlive a reload that revokes its rule.
+  type LiveUpgrade = { facts: RequestFacts; injectedKeys: Array<string>; close: () => void };
+  const liveUpgrades = new Set<LiveUpgrade>();
+  const recheckLiveUpgrades = () => {
+    for (const live of liveUpgrades) {
+      const ruled = hostMatchesProxyRules(live.facts.host, activeRules);
+      const egressAllowed = activeEgressMode === 'permissive' || ruled;
+      const decision = ruled ? evaluateProxyPolicy(live.facts, activeRules, activeEgressMode) : undefined;
+      const scoped = getRequestScopedManagedItems(live.facts, activeRules, activeManagedItems, {
+        includeApprovalGatedKeys: decision?.verdict === 'require-approval',
+      });
+      const keysStillInScope = live.injectedKeys.every((key) => scoped.some((item) => item.key === key));
+      if (!egressAllowed || decision?.verdict === 'deny' || !keysStillInScope) live.close();
+    }
+  };
+
+  const forwardUpgrade = (
+    prepared: PreparedUpstreamRequest,
+    clientSocket: net.Socket,
+    head: Buffer,
+    t: ProxiedRequestTransport,
+  ) => {
+    const upstream = prepared.verifiedSocket;
+    if (!upstream) {
+      respondRawBlocked(clientSocket, 502, 'Upstream request failed');
+      return;
+    }
+    const fail = (code: number, message: string) => {
+      upstream.destroy();
+      respondRawBlocked(clientSocket, code, message);
+    };
+    // The request head is written by hand (on the verified socket), so a value
+    // carrying CR/LF would inject headers. Client-sent values can't (the parser
+    // rejects them), but a substituted real value could; fail closed.
+    const lines: Array<string> = [];
+    for (const [name, value] of Object.entries(prepared.headers)) {
+      for (const v of Array.isArray(value) ? value : [value]) {
+        if (/[\r\n]/.test(v) || /[\r\n:]/.test(name)) {
+          fail(502, 'Blocked by the varlock credential proxy: a substituted header value contains a line break.');
+          return;
+        }
+        lines.push(`${name}: ${v}`);
+      }
+    }
+    lines.push('connection: Upgrade');
+    upstream.write(Buffer.from(`${prepared.method} ${prepared.path} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`, 'latin1'));
+    if (head.length) upstream.write(head);
+
+    const byteItems = toByteStringItems(prepared.responseScrubItems);
+    const scrub = (text: string) => (
+      prepared.shouldScrubResponse ? replaceRealWithPlaceholders(text, byteItems) : text
+    );
+    const report = (statusCode: number, scrubbedKeys: Array<string>) => onResponse?.({
+      host: t.host, method: t.method, path: t.pathOnly, statusCode, scrubbedKeys,
+    });
+
+    let buffered = Buffer.alloc(0);
+    const headTimer = setTimeout(() => fail(504, 'Upstream did not answer the WebSocket handshake'), UPGRADE_HEAD_TIMEOUT_MS);
+    const onEarlyEnd = () => {
+      clearTimeout(headTimer);
+      respondRawBlocked(clientSocket, 502, 'Upstream request failed');
+    };
+    upstream.on('error', onEarlyEnd);
+    upstream.on('close', onEarlyEnd);
+    clientSocket.on('close', () => upstream.destroy());
+    const onData = (chunk: Buffer) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      const end = buffered.indexOf('\r\n\r\n');
+      if (end === -1) {
+        if (buffered.length > MAX_UPGRADE_RESPONSE_HEAD_BYTES) {
+          clearTimeout(headTimer);
+          upstream.off('data', onData);
+          fail(502, 'Upstream sent an oversized handshake response');
+        }
+        return;
+      }
+      clearTimeout(headTimer);
+      upstream.off('data', onData);
+      upstream.off('error', onEarlyEnd);
+      upstream.off('close', onEarlyEnd);
+      const headText = buffered.subarray(0, end).toString('latin1');
+      const rest = buffered.subarray(end + 4);
+      const parsed = parseRawResponseHead(headText);
+      if (!parsed) {
+        fail(502, 'Upstream sent a malformed handshake response');
+        return;
+      }
+      const scrubbedKeys = prepared.shouldScrubResponse ? detectScrubbedKeys(headText, byteItems) : [];
+      const headerLines = parsed.headers.map(([name, value]) => `${name}: ${scrub(value)}`);
+
+      if (parsed.statusCode === 101) {
+        clientSocket.write(Buffer.from(`${scrub(parsed.statusLine)}\r\n${headerLines.join('\r\n')}\r\n\r\n`, 'latin1'));
+        if (rest.length) clientSocket.write(rest);
+        report(101, scrubbedKeys);
+        const live: LiveUpgrade = {
+          facts: prepared.facts,
+          injectedKeys: prepared.injectedKeys,
+          close: () => {
+            clientSocket.destroy();
+            upstream.destroy();
+          },
+        };
+        liveUpgrades.add(live);
+        const done = () => {
+          liveUpgrades.delete(live);
+          live.close();
+        };
+        upstream.on('error', done);
+        clientSocket.on('error', done);
+        upstream.on('close', () => {
+          liveUpgrades.delete(live);
+          clientSocket.destroySoon();
+        });
+        clientSocket.on('close', done);
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+        return;
+      }
+
+      // Not upgraded: an ordinary response (401, 426, ...). Forward it scrubbed,
+      // with a bounded, fully-read body so a reflected secret can be caught, and
+      // close (the connection was an upgrade attempt, not keep-alive).
+      readUpgradeRejectionBody(upstream, rest, parsed.headers, (body) => {
+        upstream.destroy();
+        const keptHeaders = headerLines.filter((line) => {
+          const name = line.slice(0, line.indexOf(':')).trim().toLowerCase();
+          return !['content-length', 'transfer-encoding', 'connection', 'keep-alive'].includes(name);
+        });
+        let bodyText = body === undefined ? '' : body.toString('latin1');
+        const bodyKeys = body === undefined ? [] : detectScrubbedKeys(bodyText, byteItems);
+        bodyText = scrub(bodyText);
+        if (findRealLeak(bodyText, byteItems)) {
+          respondRawBlocked(clientSocket, 502, 'Response withheld: a sensitive value could not be redacted');
+          return;
+        }
+        if (body === undefined) bodyText = '[response body withheld by the varlock credential proxy: not a bounded body]';
+        const bodyBuf = Buffer.from(bodyText, 'latin1');
+        keptHeaders.push(`content-length: ${bodyBuf.byteLength}`, 'connection: close');
+        clientSocket.end(Buffer.concat([
+          Buffer.from(`${scrub(parsed.statusLine)}\r\n${keptHeaders.join('\r\n')}\r\n\r\n`, 'latin1'),
+          bodyBuf,
+        ]));
+        report(parsed.statusCode, [...new Set([...scrubbedKeys, ...bodyKeys])]);
+      });
+    };
+    upstream.on('data', onData);
+  };
+
+  // A WebSocket handshake on a MITM'd connection. The handshake is an ordinary
+  // GET as far as policy goes, so it runs through prepareProxiedRequest
+  // unchanged: egress, block rules, approval, substitution guards (header, query,
+  // path, `Sec-WebSocket-Protocol`), and identity verification. After a `101`
+  // the two sides are spliced and frames pass through untouched: the proxy never
+  // writes a secret into a frame, placeholders inside frames stay inert, and
+  // frames are not scrubbed.
+  const handleInterceptUpgrade = async (req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer) => {
+    const respond: BlockRespond = (code, message) => respondRawBlocked(clientSocket, code, message);
     const hostHeader = req.headers.host ?? '';
+    const hostInfo = parseHostPort(hostHeader.includes(':') ? hostHeader : `${hostHeader}:443`);
+    if (!hostInfo) {
+      respond(400, 'Invalid host', true);
+      return;
+    }
+    const target = canonicalizeRequestTarget(req.url ?? '/');
+    if (!target.ok) {
+      respond(400, `Blocked by the varlock credential proxy: ${target.reason}.`, true);
+      return;
+    }
+    const t: ProxiedRequestTransport = {
+      host: hostInfo.host,
+      port: hostInfo.port || 443,
+      isHttps: true,
+      method: req.method ?? 'GET',
+      pathOnly: target.pathOnly,
+      requestTarget: target.requestTarget,
+      upstreamHostHeader: undefined,
+      tunnelTeardown: true,
+    };
+    if (normalizeHost(t.host) === VARLOCK_INTERNAL_HOST) {
+      respond(404, 'varlock proxy: unknown internal endpoint', true);
+      return;
+    }
+    const upgradeToken = String(req.headers.upgrade ?? '').trim().toLowerCase();
+    const hasBody = Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined;
+    if (upgradeToken !== 'websocket' || hasBody) {
+      onActivity?.({
+        host: t.host,
+        method: t.method,
+        path: t.pathOnly,
+        url: t.requestTarget,
+        protocol: 'websocket',
+        matched: hostMatchesProxyRules(t.host, activeRules),
+        blocked: true,
+        decision: 'blocked-protocol',
+      });
+      respond(hasBody ? 400 : 501, hasBody
+        ? 'Blocked by the varlock credential proxy: an upgrade request with a body is not supported.'
+        : `Blocked by the varlock credential proxy: only WebSocket upgrades are supported through the proxy (got "${upgradeToken || 'none'}").`, true);
+      return;
+    }
+    const prepared = await prepareProxiedRequest(t, {
+      headers: req.headers,
+      readBody: async () => Buffer.alloc(0),
+      respond,
+      protocol: 'websocket',
+      keepVerifiedSocket: true,
+    });
+    if (!prepared) return;
+    forwardUpgrade(prepared, clientSocket, head, t);
+  };
+
+  const handleInterceptRequest = async (
+    req: http.IncomingMessage | http2.Http2ServerRequest,
+    res: ClientResponse,
+  ) => {
+    // HTTP/2 carries the host in the `:authority` pseudo-header instead of `Host`.
+    const authorityHeader = req.headers[':authority'];
+    const hostHeader = req.headers.host ?? (typeof authorityHeader === 'string' ? authorityHeader : '');
     const hostInfo = parseHostPort(hostHeader.includes(':') ? hostHeader : `${hostHeader}:443`);
     if (!hostInfo) {
       res.statusCode = 400;
@@ -1874,7 +2526,8 @@ export async function startLocalProxyRuntime({
     clientSocket.on('close', () => peerSocket.destroy());
   };
 
-  type HostMitmServer = { server: https.Server; port: number };
+  type HostMitmServer = { server: http2.Http2SecureServer; port: number };
+  const mitmServerSockets = new Set<net.Socket>();
   const hostMitmServers = new Map<string, HostMitmServer>();
   // In-flight setups, keyed by host so concurrent CONNECTs to one host share a
   // server, and awaited by stop() so it is a completion barrier: a setup that
@@ -1883,14 +2536,31 @@ export async function startLocalProxyRuntime({
   const createHostMitmServer = async (normalized: string): Promise<HostMitmServer> => {
     const hostCert = await createHostCert(ca, normalized);
     if (stopping) throw new Error('varlock proxy is stopping');
-    const server = https.createServer({
+    // One server for both protocols: HTTP/1.1 (preferred, see selectMitmAlpn)
+    // and HTTP/2 for clients that offer nothing else. With allowHTTP1, HTTP/1.1
+    // connections get the ordinary node:http request/response objects, so that
+    // path is unchanged; HTTP/2 streams arrive through the compat API.
+    const server = http2.createSecureServer({
       key: hostCert.keyPem,
       cert: hostCert.certPem,
-      ALPNProtocols: ['http/1.1'],
+      allowHTTP1: true,
+      ALPNCallback: selectMitmAlpn,
     }, (req, res) => {
       handleInterceptRequest(req, res).catch(() => {
         if (!res.headersSent) res.statusCode = 502;
         res.end('Upstream MITM request failed');
+      });
+    });
+    server.on('connection', (socket: net.Socket) => {
+      mitmServerSockets.add(socket);
+      socket.on('close', () => mitmServerSockets.delete(socket));
+    });
+    // HTTP/1.1 upgrades (WebSockets) on the MITM'd connection. Without this
+    // listener node hands the upgrade to the request handler, which forwarded it
+    // as a plain GET with the real secret in it and broke the handshake.
+    server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
+      handleInterceptUpgrade(req, socket, head).catch(() => {
+        respondRawBlocked(socket, 502, 'Upstream MITM request failed');
       });
     });
 
@@ -2148,6 +2818,7 @@ export async function startLocalProxyRuntime({
       activeEgressMode = next.egressMode;
       if (next.transformSchemes) activeTransformSchemes = next.transformSchemes;
       activeConsumedTransformKeys = collectConsumedTransformKeys(activeRules, activeTransformSchemes);
+      recheckLiveUpgrades();
     },
     stop: async () => {
       stopping = true;
@@ -2164,8 +2835,15 @@ export async function startLocalProxyRuntime({
       // are destroyed from our own set.
       for (const socket of tunnelSockets) socket.destroy();
       tunnelSockets.clear();
+      for (const live of liveUpgrades) live.close();
+      liveUpgrades.clear();
+      for (const session of upstreamHttp2Sessions) session.destroy();
+      upstreamHttp2Sessions.clear();
       proxyServer.closeAllConnections?.();
-      for (const { server } of hostMitmServers.values()) server.closeAllConnections?.();
+      // The MITM servers are HTTP/2 servers (no closeAllConnections), so their
+      // accepted sockets are tracked and destroyed directly.
+      for (const socket of mitmServerSockets) socket.destroy();
+      mitmServerSockets.clear();
       await Promise.all([
         new Promise<void>((resolve) => {
           proxyServer.close(() => resolve());

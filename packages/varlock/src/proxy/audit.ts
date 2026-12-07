@@ -13,6 +13,7 @@ export type ProxyAuditDecision = | 'allow' // forwarded upstream (a secret may o
   | 'blocked-cleartext' // refused to inject a secret into a non-TLS connection
   | 'blocked-location' // placeholder appeared in a request location the rule doesn't allow substituting in
   | 'blocked-occurrences' // placeholder appeared more times than the rule's occurrence cap allows
+  | 'blocked-protocol' // the request needs a protocol the proxy can't carry here (e.g. a non-WebSocket upgrade, or HTTP/2 to an upstream without it)
   | 'blocked-transform' // a request transform failed closed (conflicting configs, credential placeholder on the wire, or unusable credential)
   | 'approval-granted' // require-approval rule matched and the approver allowed it
   | 'approval-denied'; // require-approval rule matched and approval was denied/timed-out
@@ -47,6 +48,8 @@ export type ProxyActivity = {
    * `skipped-placeholder` audit line alongside the request entry.
    */
   skippedPlaceholders?: Array<{ key: string; locations: Array<string> }>;
+  /** Wire protocol when not plain HTTP/1.1 request/response: a WebSocket handshake or an HTTP/2 stream. */
+  protocol?: 'websocket' | 'http2';
 };
 
 /** First line of every audit file — makes the file self-describing after the session record is gone. */
@@ -77,6 +80,8 @@ export type ProxyAuditEntry = {
   /** Transform scheme applied to this request (a `transform=` rule matched). */
   transformedWith?: string;
   ruleId?: string;
+  /** Wire protocol when not plain HTTP/1.1 request/response. */
+  protocol?: 'websocket' | 'http2';
 };
 
 /**
@@ -130,6 +135,7 @@ function activityToEntry(activity: ProxyActivity, ts: string): ProxyAuditEntry {
     ...(injectedKeys ? { injectedKeys } : {}),
     ...(activity.transformedWith ? { transformedWith: activity.transformedWith } : {}),
     ...(activity.ruleId ? { ruleId: activity.ruleId } : {}),
+    ...(activity.protocol ? { protocol: activity.protocol } : {}),
   };
 }
 

@@ -91,8 +91,8 @@ The proxy works with any client that honors the standard proxy and CA env vars a
 | Ruby | build-dependent | OpenSSL-linked builds work; macOS system Ruby has the same `SSL_CERT_FILE` issue as system Python |
 | Rust (reqwest etc.) | build-dependent | `native-tls`/OpenSSL backends honor `SSL_CERT_FILE`; `rustls` platform-verifier or bundled-roots builds reject the proxy CA |
 | JVM tools (java, gradle, maven) | no | the JVM ignores both the proxy and CA env vars on every platform; needs `-Dhttps.proxyHost`/`-Dhttps.proxyPort` and a custom truststore |
-| gRPC clients | no on matched hosts | gRPC requires HTTP/2 and the proxy's TLS interception is HTTP/1.1 only; hosts without a `@proxy` rule tunnel through untouched |
-| WebSockets (`wss://`) | no on matched hosts | upgrades through the interception path are unsupported; hosts without a `@proxy` rule tunnel through untouched |
+| gRPC clients | yes | served over HTTP/2; the upstream must support HTTP/2. Request bodies stream through unscanned unless a rule targets the body |
+| WebSockets (`wss://`) | yes, handshake only | placeholders are substituted in the handshake URL and headers; frames after the upgrade are relayed unscanned |
 
 :::note[Workarounds]
 - **macOS system Python:** use `requests` (reads `REQUESTS_CA_BUNDLE`), or pass the bundle explicitly: `ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])`. Pythons from python.org, Homebrew, pyenv, or `uv` need nothing.
