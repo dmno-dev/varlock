@@ -26,7 +26,7 @@
   "engines": { "node": ">=22" },
   "peerDependencies": { "varlock": "workspace:^" },
   "devDependencies": {
-    "@seekrit/sdk": "^0.12.0",
+    "@seekrit/sdk": "^0.14.0",
     "@types/node": "catalog:",
     "tsdown": "catalog:",
     "varlock": "workspace:^",
