@@ -15,6 +15,7 @@ const FAKE_BW = path.join(FAKE_BIN_DIR, 'bw');
 const BW_CONFIG_PATH = path.join(FAKE_BIN_DIR, 'bw-config.json');
 const UNLOCKS_DIR = path.join(FAKE_BIN_DIR, 'unlocks');
 const GETS_DIR = path.join(FAKE_BIN_DIR, 'gets');
+const OVERLAPS_DIR = path.join(FAKE_BIN_DIR, 'overlaps');
 
 /**
  * how many times the fake `bw unlock` has run (one file per invocation).
@@ -57,12 +58,23 @@ function countGets(): number {
   }
 }
 
+/** how many fake `bw` processes started while another one was still running */
+function countOverlaps(): number {
+  try {
+    return fs.readdirSync(OVERLAPS_DIR).length;
+  } catch {
+    return 0;
+  }
+}
+
 type BwConfig = {
   sessionToken?: string;
   unlockError?: string;
   lockedUntilReunlock?: boolean;
   /** `bw get` stays "Vault is locked." until a second unlock has run (count-based, concurrency-safe) */
   staleFirstSession?: boolean;
+  /** record when two fake `bw` processes run at the same time */
+  detectOverlap?: boolean;
   items?: Record<string, unknown>;
 };
 
@@ -71,6 +83,8 @@ function writeBwConfig(cfg: BwConfig) {
   fs.rmSync(`${BW_CONFIG_PATH}.unlocked`, { force: true });
   fs.rmSync(UNLOCKS_DIR, { recursive: true, force: true });
   fs.rmSync(GETS_DIR, { recursive: true, force: true });
+  fs.rmSync(OVERLAPS_DIR, { recursive: true, force: true });
+  fs.rmSync(path.join(FAKE_BIN_DIR, 'active'), { recursive: true, force: true });
   fs.writeFileSync(BW_CONFIG_PATH, JSON.stringify({ items: ITEMS, ...cfg }));
 }
 
@@ -240,6 +254,43 @@ describe('Bitwarden Password Manager (bwp)', () => {
       DB_D: 'cf-12345',
     },
   }, { afterResolve: () => expect(countGets()).toBe(1) }));
+
+  // Regression (#1328): on Windows every `bw` process for an account must run one at a
+  // time, including the re-unlock that heals a stale session while other reads are queued.
+  // Uses distinct items so the reads are not merged into one shared fetch.
+  test('serializes bw calls (gets and re-unlock) when enabled', async () => {
+    process.env._VARLOCK_BWP_SERIALIZE_BW_CALLS = '1';
+    try {
+      await bwpTest({
+        staleFirstSession: true,
+        detectOverlap: true,
+        items: {
+          ...ITEMS,
+          'Item B': { ...ITEMS['Production DB'], name: 'Item B' },
+          'Item C': { ...ITEMS['Production DB'], name: 'Item C' },
+        },
+      }, {
+        schema: outdent`
+          # @plugin(${PLUGIN_PATH})
+          # @initBwp(masterPassword=$BW_PW)
+          # ---
+          # @sensitive
+          BW_PW=hunter2
+          A=bwp("Production DB", field=username)
+          B=bwp("Item B", field=username)
+          C=bwp("Item C", field=username)
+        `,
+        expectValues: { A: 'db_user', B: 'db_user', C: 'db_user' },
+      }, {
+        afterResolve: () => {
+          expect(countUnlocks()).toBe(2); // 1 initial + 1 deduped re-unlock
+          expect(countOverlaps()).toBe(0);
+        },
+      })();
+    } finally {
+      delete process.env._VARLOCK_BWP_SERIALIZE_BW_CALLS;
+    }
+  }, 20_000);
 
   // Regression: when many fields resolve in parallel against a stale session, the
   // re-unlock must be deduped into a SINGLE `bw unlock`. Each `bw unlock` invalidates

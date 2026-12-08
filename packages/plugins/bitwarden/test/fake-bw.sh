@@ -27,6 +27,21 @@ if [ ! -f "$CONFIG_FILE" ]; then
   exit 1
 fi
 
+# With "detectOverlap": true, each process marks itself active for its lifetime and
+# records an overlap under `<dir>/overlaps/` if another fake `bw` is active at the same
+# time. Tests use this to check that `bw` calls are serialized.
+if grep -q '"detectOverlap":true' "$CONFIG_FILE"; then
+  ACTIVE_DIR="$SCRIPT_DIR/active"
+  mkdir -p "$ACTIVE_DIR" "$SCRIPT_DIR/overlaps"
+  # mark active first, then check after a pause, so two processes that start at the
+  # same moment still see each other
+  touch "$ACTIVE_DIR/$$"
+  trap 'rm -f "$ACTIVE_DIR/$$"' EXIT
+  sleep 0.1
+  if [ "$(ls -A "$ACTIVE_DIR" | wc -l)" -gt 1 ]; then touch "$SCRIPT_DIR/overlaps/$$"; fi
+  sleep 0.1
+fi
+
 case "$1" in
   unlock)
     # bw unlock --raw [--passwordenv BW_VARLOCK_MASTERPW]

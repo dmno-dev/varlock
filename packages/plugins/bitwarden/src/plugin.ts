@@ -620,11 +620,16 @@ const itemFetchInFlight = new Map<string, Promise<BwItem>>();
 // Every `bw` process reads and rewrites the CLI's single `data.json` (via lowdb, which
 // writes non-atomically). On Windows, concurrent processes collide on that file: writes
 // fail with EBUSY and readers can see it half-written, after which `bw` empties it
-// (logging the CLI out). So on Windows we run `bw get` calls one at a time per account.
-const SERIALIZE_BW_CALLS = process.platform === 'win32';
+// (logging the CLI out). So on Windows we run every `bw` process (gets and unlocks) one
+// at a time per account. Only wrap a single `bw` invocation in this queue, never a whole
+// resolution: a queued call that awaited a re-unlock queued behind it would deadlock.
+// `_VARLOCK_BWP_SERIALIZE_BW_CALLS=1` forces it on elsewhere (used by tests).
+function shouldSerializeBwCalls() {
+  return process.platform === 'win32' || process.env._VARLOCK_BWP_SERIALIZE_BW_CALLS === '1';
+}
 const bwCallQueueTail = new Map<string, Promise<unknown>>();
 function runBwSerialized<T>(accountKey: string, fn: () => Promise<T>): Promise<T> {
-  if (!SERIALIZE_BW_CALLS) return fn();
+  if (!shouldSerializeBwCalls()) return fn();
   // the stored tail never rejects, so one failed call does not block the ones after it
   const prev = bwCallQueueTail.get(accountKey) ?? Promise.resolve();
   const next = prev.then(fn);
@@ -701,7 +706,10 @@ class BitwardenPasswordManagerInstance {
         ].join('\n'),
       });
     }
-    return await unlockVault({ masterPassword, appDataDir: this.appDataDir });
+    return await runBwSerialized(
+      this.accountKey,
+      () => unlockVault({ masterPassword, appDataDir: this.appDataDir }),
+    );
   }
 
   /**
