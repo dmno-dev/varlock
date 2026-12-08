@@ -27,59 +27,92 @@ import { commandFn } from '../encrypt.command.js';
 const originalStdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin')!;
 const originalStdin = process.stdin;
 const originalStdinIsTTY = process.stdin.isTTY;
+const originalStdoutIsTTY = process.stdout.isTTY;
 
-describe('encrypt command output format', () => {
+function setStdoutIsTTY(value: boolean) {
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value });
+}
+
+function pipeStdin(value: string) {
+  const stdin = Readable.from([Buffer.from(value)]);
+  Object.defineProperty(stdin, 'isTTY', { configurable: true, value: false });
+  Object.defineProperty(process, 'stdin', { configurable: true, value: stdin });
+}
+
+function spyOutput() {
+  const stdoutWrite = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const stderrWrite = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const log = vi.spyOn(console, 'log').mockReturnValue(undefined);
+  const error = vi.spyOn(console, 'error').mockReturnValue(undefined);
+  const stdout = () => stdoutWrite.mock.calls.map(([chunk]) => String(chunk)).join('');
+  return {
+    stdout, stderrWrite, log, error,
+  };
+}
+
+describe('encrypt command output', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+    setStdoutIsTTY(false);
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     Object.defineProperty(originalStdin, 'isTTY', { configurable: true, value: originalStdinIsTTY });
     Object.defineProperty(process, 'stdin', originalStdinDescriptor);
+    setStdoutIsTTY(originalStdoutIsTTY);
   });
 
-  test('raw format requires piped stdin rather than prompting interactively', async () => {
-    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  test('piped stdin writes only the varlock() value to stdout', async () => {
+    pipeStdin('test-secret');
+    const out = spyOutput();
 
-    await expect(commandFn({ values: { format: 'raw' } } as any))
-      .rejects.toThrow('--format raw requires a value on stdin');
+    await commandFn({ values: {} } as any);
 
-    expect(stdoutWrite).not.toHaveBeenCalled();
+    expect(out.stdout()).toBe('varlock("local:encrypted-payload")\n');
+    expect(out.log).not.toHaveBeenCalled();
     expect(password).not.toHaveBeenCalled();
+    expect(out.error).toHaveBeenCalledWith('Using file-based backend (file-based)');
   });
 
-  test('raw format writes only the varlock expression to stdout when stdin is piped', async () => {
-    const stdin = Readable.from([Buffer.from('test-secret')]);
-    Object.defineProperty(stdin, 'isTTY', { configurable: true, value: false });
-    Object.defineProperty(process, 'stdin', { configurable: true, value: stdin });
-    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
-    const log = vi.spyOn(console, 'log').mockReturnValue(undefined);
-    const error = vi.spyOn(console, 'error').mockReturnValue(undefined);
+  test('interactive prompt renders on stderr, keeping stdout capturable', async () => {
+    const out = spyOutput();
 
-    await commandFn({ values: { format: 'raw' } } as any);
+    await commandFn({ values: {} } as any);
 
-    expect(stdoutWrite).toHaveBeenCalledExactlyOnceWith('varlock("local:encrypted-payload")\n');
-    expect(log).not.toHaveBeenCalled();
-    expect(password).not.toHaveBeenCalled();
-    expect(error).toHaveBeenCalledWith('Using file-based backend (file-based)');
+    expect(password).toHaveBeenCalledWith(expect.objectContaining({ output: process.stderr }));
+    expect(out.stderrWrite).toHaveBeenCalledWith('password prompt output');
+    expect(out.stdout()).toBe('varlock("local:encrypted-payload")\n');
+    expect(out.log).not.toHaveBeenCalled();
   });
 
-  test('pretty format keeps the existing copy/paste output', async () => {
-    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
-    const log = vi.spyOn(console, 'log').mockReturnValue(undefined);
+  test('--key prefixes the output with the key name', async () => {
+    pipeStdin('test-secret');
+    const out = spyOutput();
 
-    await commandFn({ values: { format: 'pretty' } } as any);
+    await commandFn({ values: { key: 'API_KEY' } } as any);
 
-    expect(stdoutWrite).toHaveBeenCalledWith('password prompt output');
-    expect(stdoutWrite.mock.calls.map(([chunk]) => String(chunk)).join(''))
-      .toContain('password prompt output');
-    expect(log).toHaveBeenCalledWith('SOME_SENSITIVE_KEY=varlock("local:encrypted-payload")');
+    expect(out.stdout()).toBe('API_KEY=varlock("local:encrypted-payload")\n');
   });
 
-  test('raw format cannot be combined with --file', async () => {
-    await expect(commandFn({ values: { format: 'raw', file: '.env.local' } } as any))
-      .rejects.toThrow('--format raw is only available when encrypting a single value');
+  test('copy hint is shown on stderr only when stdout is a terminal', async () => {
+    setStdoutIsTTY(true);
+    const out = spyOutput();
+
+    await commandFn({ values: {} } as any);
+
+    expect(out.error).toHaveBeenCalledWith(expect.stringContaining('Use this as the value of a key'));
+    expect(out.stdout()).toBe('varlock("local:encrypted-payload")\n');
+  });
+
+  test('--key cannot be combined with --file', async () => {
+    await expect(commandFn({ values: { key: 'API_KEY', file: '.env.local' } } as any))
+      .rejects.toThrow('--key is only available when encrypting a single value');
+  });
+
+  test('--key rejects invalid key names', async () => {
+    await expect(commandFn({ values: { key: 'BAD KEY' } } as any))
+      .rejects.toThrow('Invalid key name');
   });
 });

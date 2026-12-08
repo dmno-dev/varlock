@@ -106,15 +106,16 @@ async function encryptFile(keyId: string, filePath: string) {
 
 export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) => {
   const filePath = ctx.values.file;
-  const rawOutput = ctx.values.format === 'raw';
-  if (filePath && rawOutput) {
-    throw new CliExitError('--format raw is only available when encrypting a single value');
+  const itemKey = ctx.values.key;
+  if (filePath && itemKey) {
+    throw new CliExitError('--key is only available when encrypting a single value, not with --file');
   }
-  if (rawOutput && process.stdin.isTTY) {
-    throw new CliExitError('--format raw requires a value on stdin; pipe or redirect one, or omit --format raw to use the interactive prompt');
+  if (itemKey && !/^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(itemKey)) {
+    throw new CliExitError(`Invalid key name: ${itemKey}`);
   }
 
-  const log = (message?: string) => (rawOutput ? console.error(message) : console.log(message));
+  // Status messages and prompts go to stderr so stdout carries only the encrypted value
+  const log = (message = '') => console.error(message);
   const keyId = String(ctx.values['key-id'] || 'varlock-default');
   const backend = localEncrypt.getBackendInfo();
 
@@ -186,6 +187,7 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
     const prompted = await password({
       message: 'Enter the value you want to encrypt',
       hint: 'for multi-line values, pipe via stdin',
+      output: process.stderr,
     });
     if (isCancel(prompted)) return gracefulExit();
     try {
@@ -198,10 +200,11 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
     }
   }
 
-  if (rawOutput) {
-    process.stdout.write(`varlock("local:${ciphertext}")\n`);
-  } else {
-    console.log('\nCopy this into your .env.local file and rename the key appropriately:\n');
-    console.log(`SOME_SENSITIVE_KEY=varlock("local:${ciphertext}")`);
+  const encryptedValue = `varlock("local:${ciphertext}")`;
+  if (process.stdout.isTTY) {
+    log(itemKey
+      ? '\nCopy this into your .env.local file:\n'
+      : '\nUse this as the value of a key in your .env.local file (e.g. MY_KEY=varlock(...)):\n');
   }
+  process.stdout.write(`${itemKey ? `${itemKey}=` : ''}${encryptedValue}\n`);
 };

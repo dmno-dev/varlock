@@ -400,7 +400,9 @@ export const password = async (opts: PasswordOptions) => {
     // WSL interop terminals have shown similar repeated-prompt issues.
     if (process.platform === 'win32' || isWSL()) {
       const { password: clackPassword, isCancel } = await import('@clack/prompts');
-      const result = await clackPassword({ message: opts.message, mask });
+      const result = await clackPassword({
+        message: opts.message, mask, input: opts.input, output: opts.output,
+      });
       return isCancel(result) ? Symbol('cancel') : result;
     }
 
