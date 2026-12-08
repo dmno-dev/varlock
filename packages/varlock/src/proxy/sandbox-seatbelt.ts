@@ -25,7 +25,8 @@ import { getUserVarlockDir } from '../lib/user-config-dir';
  *     so a jailed process can't read keychain secrets directly (via `security`
  *     or `SecItemCopyMatching`) — trustd is left allowed so TLS trust still
  *     works, and
- *   - mach lookups to warm credential agents (1Password, ...).
+ *   - mach lookups to warm credential agents (1Password, ...), including their
+ *     Team ID prefixed service names.
  *
  * Removing the *capability* is what makes the same-uid "out-of-tree escape"
  * (env-scrub + double-fork/`setsid` to evade process-ancestry detection)
@@ -41,8 +42,17 @@ export function isBuiltinSandboxSupported(platform: NodeJS.Platform = process.pl
 /** Absolute path to the `sandbox-exec` binary shipped on every macOS. */
 export const SANDBOX_EXEC_PATH = '/usr/bin/sandbox-exec';
 
-/** mach service prefixes for warm credential agents we deny lookups to by default. */
-const DEFAULT_DENY_MACH_PREFIXES = ['com.1password'];
+/**
+ * mach service prefixes for warm credential agents we deny lookups to by default.
+ * `com.agilebits` covers 1Password 7 helpers still registered on upgraded machines.
+ *
+ * Each prefix is denied both bare AND behind a Team ID style prefix (see
+ * `teamPrefixedRegex`): 1Password 8 registers its services as
+ * `2BUA8C4S2C.com.1password.*` (AgileBits' Team ID in front), which a plain
+ * `global-name-prefix "com.1password"` does not match. Missing that let a
+ * jailed `op` reach the desktop app and read any item.
+ */
+const DEFAULT_DENY_MACH_PREFIXES = ['com.1password', 'com.agilebits'];
 
 /**
  * Exact mach service names denied by default: the macOS keychain daemons. The
@@ -77,6 +87,21 @@ export type SeatbeltProfileInputs = {
 /** Escape a filesystem path / literal for a double-quoted SBPL string. */
 function sbplString(value: string): string {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * SBPL regex matching `prefix` behind a single leading `<TEAMID>.` label, e.g.
+ * `2BUA8C4S2C.com.1password.browser-helper` for prefix `com.1password`.
+ *
+ * The label is matched with `[A-Za-z0-9]+` rather than a 10-char Team ID on
+ * purpose: SBPL's regex engine does NOT support `{n}` bounded repetition, and a
+ * pattern using it silently never matches (verified on macOS 26: `^[A-Z0-9]{10}\\.`
+ * does not deny `2BUA8C4S2C.com.1password.*`, `^[A-Za-z0-9]+\\.` does).
+ */
+function teamPrefixedRegex(prefix: string): string {
+  if (prefix.includes('"')) throw new Error(`Invalid mach service prefix: ${prefix}`);
+  const escaped = prefix.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
+  return `#"^[A-Za-z0-9]+\\.${escaped}"`;
 }
 
 /**
@@ -144,6 +169,7 @@ export function buildSeatbeltProfile(inputs: SeatbeltProfileInputs = {}): string
     }
     for (const prefix of denyMachPrefixes) {
       lines.push(`(deny mach-lookup (global-name-prefix ${sbplString(prefix)}))`);
+      lines.push(`(deny mach-lookup (global-name-regex ${teamPrefixedRegex(prefix)}))`);
     }
   }
 
