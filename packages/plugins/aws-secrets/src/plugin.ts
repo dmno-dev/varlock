@@ -360,7 +360,10 @@ class AwsPluginInstance {
           ].join('\n');
         } else {
           errorMessage = 'Authentication failed with provided credentials';
-          errorTip = 'Verify that your AWS credentials are valid and have the required permissions';
+          errorTip = [
+            err.message,
+            'Verify that your AWS credentials are valid and have the required permissions',
+          ].join('\n');
         }
       } else if (err.message) {
         errorMessage = `AWS Secrets Manager error: ${err.message}`;
@@ -456,7 +459,10 @@ class AwsPluginInstance {
           ].join('\n');
         } else {
           errorMessage = 'Authentication failed with provided credentials';
-          errorTip = 'Verify that your AWS credentials are valid and have the required permissions';
+          errorTip = [
+            err.message,
+            'Verify that your AWS credentials are valid and have the required permissions',
+          ].join('\n');
         }
       } else if (err.message) {
         errorMessage = `AWS Parameter Store error: ${err.message}`;

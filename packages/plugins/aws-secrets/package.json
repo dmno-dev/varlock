@@ -20,7 +20,9 @@
   "scripts": {
     "dev": "tsdown --watch",
     "build": "tsdown",
+    "build:test": "tsdown --config tsdown.test.config.ts",
     "test": "vitest",
+    "test:ci": "bun run build:test && vitest --run",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [
