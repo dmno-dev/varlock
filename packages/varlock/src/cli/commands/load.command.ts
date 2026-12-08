@@ -10,7 +10,7 @@ import {
 import { getCliItemFilter } from '../helpers/item-filter';
 import { applyFrozenArg, getFrozenEnv } from '../helpers/frozen-env-cli';
 import { printFrozenEnv } from '../helpers/print-frozen-env';
-import { formatShellValue } from '../helpers/shell-value';
+import { formatEnvFileValue, formatShellValue } from '../helpers/shell-value';
 import { CliExitError } from '../helpers/exit-error';
 import { type TypedGunshiCommandFn } from '../helpers/gunshi-type-utils';
 import ansis from 'ansis';
@@ -229,11 +229,7 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
         strValue = '';
       } else if (typeof value === 'string' || typeof value === 'object') {
         const stringForm = resolvedEnvStrings[key] ?? '';
-        if (outputFormat === 'shell') {
-          strValue = formatShellValue(stringForm);
-        } else {
-          strValue = `"${stringForm.replaceAll('"', '\\"').replaceAll('\n', '\\n')}"`;
-        }
+        strValue = outputFormat === 'shell' ? formatShellValue(stringForm) : formatEnvFileValue(stringForm);
       } else {
         // bare scalars (numbers/booleans) stay unquoted so re-reading infers the same type
         strValue = String(value);

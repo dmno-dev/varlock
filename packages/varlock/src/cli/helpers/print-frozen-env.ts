@@ -7,7 +7,7 @@ import { redactSensitiveDisplayValue } from '../../lib/sensitive-value';
 import { injectedEnvStringForm } from '../../lib/injected-env-provenance';
 import { getBootItems } from '../../lib/frozen-boot-keys';
 import { redactString } from '../../runtime/lib/redaction';
-import { formatShellValue } from './shell-value';
+import { formatEnvFileValue, formatShellValue } from './shell-value';
 
 /**
  * `varlock load` output for a frozen env (`--frozen`), built from the frozen graph alone: it
@@ -78,7 +78,7 @@ export function printFrozenEnv(graph: SerializedEnvGraph, opts: {
         const stringForm = injectedEnvStringForm(item) ?? '';
         strValue = opts.format === 'shell'
           ? formatShellValue(stringForm)
-          : `"${stringForm.replaceAll('"', '\\"').replaceAll('\n', '\\n')}"`;
+          : formatEnvFileValue(stringForm);
       } else {
         // bare scalars (numbers/booleans) stay unquoted so re-reading infers the same type
         strValue = String(item.value);

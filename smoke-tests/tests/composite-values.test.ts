@@ -18,11 +18,11 @@ describe('composite (array/object) values', () => {
   test('load --format env outputs flat string forms', () => {
     const result = varlockLoad({ cwd: CWD, format: 'env' });
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('ALLOWED_EMAILS="admin@example.com,support@example.com"');
+    expect(result.stdout).toContain("ALLOWED_EMAILS='admin@example.com,support@example.com'");
     // custom separator respected on output
-    expect(result.stdout).toContain('SCORES="10;20"');
-    // objects serialize as JSON (quotes escaped in env format)
-    expect(result.stdout).toContain('ENDPOINTS="{\\"api\\":\\"https://api.example.com\\"}"');
+    expect(result.stdout).toContain("SCORES='10;20'");
+    // objects serialize as JSON (single-quoted, so inner double quotes need no escaping)
+    expect(result.stdout).toContain('ENDPOINTS=\'{"api":"https://api.example.com"}\'');
   });
 
   test('run injects flat strings into the child process env', () => {
