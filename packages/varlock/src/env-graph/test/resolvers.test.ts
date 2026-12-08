@@ -778,13 +778,13 @@ describe('isEmpty()', functionValueTests({
   },
 }));
 
-describe('jsonField()', functionValueTests({
+describe('jsonKey()', functionValueTests({
   'reads a top-level and a nested field': {
     input: outdent`
       SRC="{\\"AccessKeyId\\":\\"AKIA1\\",\\"db\\":{\\"host\\":\\"db.example.com\\",\\"port\\":5432}}"
-      TOP=jsonField($SRC, "AccessKeyId")
-      NESTED=jsonField($SRC, "db.host")
-      NUMBER=jsonField($SRC, "db.port")
+      TOP=jsonKey($SRC, "AccessKeyId")
+      NESTED=jsonKey($SRC, "db.host")
+      NUMBER=jsonKey($SRC, "db.port")
     `,
     expected: {
       TOP: 'AKIA1',
@@ -795,8 +795,8 @@ describe('jsonField()', functionValueTests({
   'returns objects and arrays as JSON text': {
     input: outdent`
       SRC="{\\"db\\":{\\"host\\":\\"h\\",\\"port\\":1},\\"list\\":[1,2]}"
-      OBJ=jsonField($SRC, "db")
-      ARR=jsonField($SRC, "list")
+      OBJ=jsonKey($SRC, "db")
+      ARR=jsonKey($SRC, "list")
     `,
     expected: {
       OBJ: '{"host":"h","port":1}',
@@ -806,30 +806,30 @@ describe('jsonField()', functionValueTests({
   'an exact top-level key wins over a dot path': {
     input: outdent`
       SRC="{\\"db.host\\":\\"exact\\",\\"db\\":{\\"host\\":\\"nested\\"}}"
-      ITEM=jsonField($SRC, "db.host")
+      ITEM=jsonKey($SRC, "db.host")
     `,
     expected: { ITEM: 'exact' },
   },
   'empty source stays undefined': {
     input: outdent`
-      ITEM=jsonField("", "a")
-      UNDEF=jsonField(undefined, "a")
+      ITEM=jsonKey("", "a")
+      UNDEF=jsonKey(undefined, "a")
     `,
     expected: { ITEM: undefined, UNDEF: undefined },
   },
   'error - missing key': {
     input: outdent`
       SRC="{\\"a\\":1}"
-      ITEM=jsonField($SRC, "b")
+      ITEM=jsonKey($SRC, "b")
     `,
     expected: { ITEM: ResolutionError },
   },
   'error - source is not JSON': {
-    input: 'ITEM=jsonField("not json", "a")',
+    input: 'ITEM=jsonKey("not json", "a")',
     expected: { ITEM: ResolutionError },
   },
   'error - path is missing': {
-    input: 'ITEM=jsonField("{}")',
+    input: 'ITEM=jsonKey("{}")',
     expected: { ITEM: SchemaError },
   },
 }));

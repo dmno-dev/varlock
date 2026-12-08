@@ -920,8 +920,8 @@ export const DomainFromUrlResolver: typeof Resolver = createResolver({
   },
 });
 
-export const JsonFieldResolver: typeof Resolver = createResolver({
-  name: 'jsonField',
+export const JsonKeyResolver: typeof Resolver = createResolver({
+  name: 'jsonKey',
   icon: 'mdi:code-json',
   argsSchema: {
     type: 'array',
@@ -1415,7 +1415,7 @@ export const BaseResolvers: Array<ResolverChildClass> = [
   OrResolver,
   IsEmptyResolver,
   DomainFromUrlResolver,
-  JsonFieldResolver,
+  JsonKeyResolver,
   RegexResolver,
   InferFromPrefixResolver,
 ];
