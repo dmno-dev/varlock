@@ -20,6 +20,8 @@ type FakeVaultApi = {
 async function startFakeVaultApi(opts?: {
   clientToken?: string;
   leaseDuration?: number;
+  /** KV v2 secrets keyed by API path, e.g. `/v1/secret/data/myapp/config` */
+  kvSecrets?: Record<string, Record<string, unknown>>;
 }): Promise<FakeVaultApi> {
   const clientToken = opts?.clientToken ?? 'hvs.fake-client-token';
   const leaseDuration = opts?.leaseDuration ?? 3600;
@@ -65,6 +67,12 @@ async function startFakeVaultApi(opts?: {
           lease_duration: leaseDuration,
         },
       });
+      return;
+    }
+
+    const kvSecret = opts?.kvSecrets?.[requestUrl.pathname];
+    if (req.method === 'GET' && kvSecret) {
+      sendJson(200, { data: { data: kvSecret, metadata: {} } });
       return;
     }
 
@@ -246,4 +254,68 @@ describe('hashicorp-vault vaultToken()', () => {
     `,
     expectSensitive: { BAO_TOKEN: true },
   }));
+});
+
+describe('hashicorp-vault vaultSecret() KV v2 paths', () => {
+  test('uses the first path segment as the mount by default', async () => {
+    const api = await startFakeVaultApi({
+      kvSecrets: {
+        '/v1/secret/data/myapp/config': { 'api-key': 'default-mount-key' },
+      },
+    });
+    try {
+      await pluginTest({
+        injectValues: { VAULT_ADDR: api.url, VAULT_TOKEN: 'hvs.explicit-token' },
+        schema: outdent`
+          # @plugin(${PLUGIN_PATH})
+          # @initHcpVault(url=$VAULT_ADDR, token=$VAULT_TOKEN, defaultPath="secret/myapp/config")
+          # ---
+          VAULT_ADDR=
+          # @type=vaultToken
+          VAULT_TOKEN=
+          API_KEY=vaultSecret("#api-key")
+        `,
+        expectValues: { API_KEY: 'default-mount-key' },
+      })();
+    } finally {
+      await api.close();
+    }
+  });
+
+  test('supports an explicit multi-segment mount', async () => {
+    const api = await startFakeVaultApi({
+      kvSecrets: {
+        '/v1/team-a/kv/data/myapp/config': { 'api-key': 'team-a-key' },
+        '/v1/team-a/kv/data/otherapp/config': { key: 'other-key' },
+        '/v1/team-a/kv/data/prefixed/app/config': { key: 'prefixed-key' },
+      },
+    });
+    try {
+      await pluginTest({
+        injectValues: { VAULT_ADDR: api.url, VAULT_TOKEN: 'hvs.explicit-token' },
+        schema: outdent`
+          # @plugin(${PLUGIN_PATH})
+          # @initHcpVault(url=$VAULT_ADDR, token=$VAULT_TOKEN, mount="/team-a/kv/", defaultPath="myapp/config")
+          # @initHcpVault(id=prefixed, url=$VAULT_ADDR, token=$VAULT_TOKEN, mount="team-a/kv", pathPrefix="prefixed")
+          # ---
+          VAULT_ADDR=
+          # @type=vaultToken
+          VAULT_TOKEN=
+          API_KEY=vaultSecret("#api-key")
+          OTHER=vaultSecret("otherapp/config#key")
+          PREFIXED=vaultSecret(prefixed, "app/config#key")
+        `,
+        expectValues: {
+          API_KEY: 'team-a-key',
+          OTHER: 'other-key',
+          PREFIXED: 'prefixed-key',
+        },
+      })();
+
+      const kvRequests = api.requests.filter((r) => r.method === 'GET').map((r) => r.url);
+      expect(kvRequests).not.toContain('/v1/team-a/data/kv/myapp/config');
+    } finally {
+      await api.close();
+    }
+  });
 });

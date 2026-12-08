@@ -55,6 +55,8 @@ class VaultPluginInstance {
   private secretId?: string;
   private defaultPath?: string;
   private pathPrefix?: string;
+  /** explicit KV v2 mount path (may contain multiple segments, e.g. `team-a/kv`) */
+  private mount?: string;
   private jwtRole?: string;
   private jwtAuthPath?: string;
   private oidcToken?: string;
@@ -80,6 +82,7 @@ class VaultPluginInstance {
     jwtRole?: any,
     jwtAuthPath?: any,
     oidcToken?: any,
+    mount?: any,
   ) {
     this.url = url ? String(url).replace(/\/+$/, '') : undefined;
     this.namespace = namespace ? String(namespace) : undefined;
@@ -91,6 +94,8 @@ class VaultPluginInstance {
     this.jwtRole = jwtRole ? String(jwtRole) : undefined;
     this.jwtAuthPath = jwtAuthPath ? String(jwtAuthPath) : 'jwt';
     this.oidcToken = oidcToken ? String(oidcToken) : undefined;
+    const trimmedMount = mount ? String(mount).replace(/^\/+|\/+$/g, '') : '';
+    this.mount = trimmedMount || undefined;
     debug(
       'vault instance',
       this.id,
@@ -108,16 +113,21 @@ class VaultPluginInstance {
       this.defaultPath,
       'pathPrefix:',
       this.pathPrefix,
+      'mount:',
+      this.mount,
     );
   }
 
   private _cacheKeyIdentity?: string;
   /** short hash identifying which Vault server/namespace is being read, used to namespace cache keys */
   get cacheKeyIdentity() {
-    // the secret value at a path is determined by server + namespace
+    // the secret value at a path is determined by server + namespace (+ explicit mount)
     // (the token only affects authorization, not which value lives at the path)
+    // mount is only included when set, so existing cache keys stay valid
+    const identityParts: Array<string | undefined> = [this.url, this.namespace];
+    if (this.mount) identityParts.push(this.mount);
     this._cacheKeyIdentity ??= createHash('sha256')
-      .update(JSON.stringify([this.url, this.namespace]))
+      .update(JSON.stringify(identityParts))
       .digest('hex')
       .slice(0, 12);
     return this._cacheKeyIdentity;
@@ -352,11 +362,16 @@ class VaultPluginInstance {
 
     // Split path into mount and secret path for KV v2 API
     // e.g., "secret/apple/music" -> mount="secret", kvPath="apple/music"
+    // If an explicit mount is configured, the whole path is inside that mount
+    // e.g., mount="team-a/kv", "myapp/config" -> kvPath="myapp/config"
     // API endpoint: GET /v1/{mount}/data/{kvPath}
     const slashIdx = secretPath.indexOf('/');
     let mount: string;
     let kvPath: string;
-    if (slashIdx === -1) {
+    if (this.mount) {
+      mount = this.mount;
+      kvPath = secretPath.replace(/^\/+|\/+$/g, '');
+    } else if (slashIdx === -1) {
       mount = secretPath;
       kvPath = '';
     } else {
@@ -368,11 +383,14 @@ class VaultPluginInstance {
       ? `${this.url}/v1/${mount}/data/${kvPath}`
       : `${this.url}/v1/${mount}/data`;
 
+    // full path for messages, including an explicit mount if configured
+    const displayPath = this.mount ? [mount, kvPath].filter(Boolean).join('/') : secretPath;
+
     const headers: Record<string, string> = { 'X-Vault-Token': token };
     if (this.namespace) headers['X-Vault-Namespace'] = this.namespace;
 
     try {
-      debug(`Fetching secret: ${secretPath}`);
+      debug(`Fetching secret: ${displayPath}`);
 
       const response = await ky.get(apiUrl, { headers })
         .json<{ data: { data: Record<string, any>; metadata: any } }>();
@@ -393,18 +411,22 @@ class VaultPluginInstance {
         const status = err.response.status;
 
         if (status === 404) {
-          errorMessage = `Secret at path "${secretPath}" not found`;
+          errorMessage = `Secret at path "${displayPath}" not found`;
           errorTip = [
             'Verify the secret exists in Vault:',
-            `  vault kv get ${secretPath}`,
+            this.mount
+              ? `  vault kv get -mount=${mount} ${kvPath}`
+              : `  vault kv get ${secretPath}`,
             '',
             'Common issues:',
-            '  - The mount point may be wrong (first path segment)',
+            this.mount
+              ? `  - The mount point may be wrong (configured mount="${mount}")`
+              : '  - The mount point may be wrong (first path segment). For multi-segment mounts, set mount= in @initHcpVault()',
             '  - The secret path may not exist',
             '  - KV v1 secrets use a different API format',
           ].join('\n');
         } else if (status === 403) {
-          errorMessage = `Permission denied for path "${secretPath}"`;
+          errorMessage = `Permission denied for path "${displayPath}"`;
           errorTip = [
             'Ensure your token has the correct policy. Required capability: read',
             'Example policy:',
@@ -508,6 +530,7 @@ plugin.registerRootDecorator({
       jwtRoleResolver: objArgs.jwtRole,
       jwtAuthPathResolver: objArgs.jwtAuthPath,
       oidcTokenResolver: objArgs.oidcToken,
+      mountResolver: objArgs.mount,
     };
   },
   async execute({
@@ -523,6 +546,7 @@ plugin.registerRootDecorator({
     jwtRoleResolver,
     jwtAuthPathResolver,
     oidcTokenResolver,
+    mountResolver,
   }) {
     const url = await urlResolver.resolve();
     const namespace = await namespaceResolver?.resolve();
@@ -534,6 +558,7 @@ plugin.registerRootDecorator({
     const jwtRole = await jwtRoleResolver?.resolve();
     const jwtAuthPath = await jwtAuthPathResolver?.resolve();
     const oidcToken = await oidcTokenResolver?.resolve();
+    const mount = await mountResolver?.resolve();
     pluginInstances[id].setAuth(
       url,
       namespace,
@@ -545,6 +570,7 @@ plugin.registerRootDecorator({
       jwtRole,
       jwtAuthPath,
       oidcToken,
+      mount,
     );
     const cacheTtl = await resolveCacheTtl(cacheTtlResolver);
     if (cacheTtl !== undefined) {

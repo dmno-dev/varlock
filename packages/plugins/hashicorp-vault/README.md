@@ -200,6 +200,22 @@ You can even use dynamic prefixes:
 DB_HOST=vaultSecret("db/config#HOST")
 ```
 
+### Multi-segment mounts
+
+By default, the first path segment is treated as the KV v2 mount. If your KV v2 engine is mounted at a path with more than one segment (e.g., `team-a/kv`), set `mount` explicitly. The whole secret path (including `defaultPath` and `pathPrefix`) is then treated as the path inside that mount:
+
+```env-spec
+# @initHcpVault(url="https://vault.example.com:8200", mount="team-a/kv", defaultPath="myapp/config")
+# ---
+
+# Fetches GET /v1/team-a/kv/data/myapp/config
+API_KEY=vaultSecret("#api-key")
+# Fetches GET /v1/team-a/kv/data/otherapp/config
+OTHER=vaultSecret("otherapp/config#key")
+```
+
+This matches `vault kv get -mount=team-a/kv myapp/config`. Leading and trailing slashes on `mount` are ignored.
+
 ### Bulk loading secrets
 
 Use `raw=true` with `@setValuesBulk` to load all key/value pairs from a Vault path at once, instead of wiring up each secret individually:
@@ -259,6 +275,7 @@ Initialize a HashiCorp Vault plugin instance.
 - `namespace?: string` - Vault Enterprise namespace
 - `defaultPath?: string` - Default secret path when no path argument is given to `vaultSecret()`
 - `pathPrefix?: string` - Prefix automatically prepended to all secret paths
+- `mount?: string` - Explicit KV v2 mount path (e.g., `team-a/kv`). When set, the whole secret path is treated as the path inside this mount instead of using the first path segment as the mount
 - `jwtRole?: string` - JWT auth method role name (enables OIDC workload identity)
 - `jwtAuthPath?: string` - JWT auth method mount path (defaults to `jwt`)
 - `oidcToken?: string` - Explicit OIDC JWT token (auto-detected from platform if not provided)
@@ -290,7 +307,7 @@ By default, the item key (variable name) is used as the JSON key to extract from
 
 **How paths work:**
 
-Vault KV v2 stores key/value pairs at a path. Given a path like `secret/myapp/config`, the plugin calls `GET /v1/secret/data/myapp/config` (the first path segment is the mount point, and `/data/` is inserted for the KV v2 API).
+Vault KV v2 stores key/value pairs at a path. Given a path like `secret/myapp/config`, the plugin calls `GET /v1/secret/data/myapp/config` (the first path segment is the mount point, and `/data/` is inserted for the KV v2 API). If `mount` is set in `@initHcpVault()`, it is used as the mount and the whole path is treated as the path inside it.
 
 #### `vaultToken()`
 
@@ -382,7 +399,7 @@ vault kv put secret/myapp/config \
 
 ### Secret not found
 - Verify the secret exists: `vault kv get secret/myapp/config`
-- Check the mount point is correct (first path segment, typically `secret`)
+- Check the mount point is correct (first path segment, typically `secret`). If your mount path has more than one segment, set `mount` in `@initHcpVault()`
 - Ensure you're using KV v2, not KV v1 (different API format)
 
 ### Permission denied
