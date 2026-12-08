@@ -24,14 +24,7 @@ function pwshStringLiteral(text: string): string {
  * types they are.
  */
 function psTypeName(csharpType: string): string {
-  const nullable = csharpType.endsWith('?');
-  const base = nullable ? csharpType.slice(0, -1) : csharpType;
-  if (base === 'string' || base === 'object') return base;
-  const names: Record<string, string> = {
-    long: 'long', double: 'double', bool: 'bool', JsonElement: 'JsonElement',
-  };
-  const name = names[base] ?? base;
-  return nullable ? `${name}?` : name;
+  return csharpType === 'string?' || csharpType === 'object?' ? csharpType.slice(0, -1) : csharpType;
 }
 
 /** Each property's C# type, keyed by property name, read from the `{ get; init; }` declarations. */
@@ -105,7 +98,7 @@ function helpLines(
     '.DESCRIPTION',
     'Reads the __VARLOCK_ENV environment variable set by `varlock run`, decrypts it if it is a varlock:v1 blob using _VARLOCK_ENV_KEY, and returns the typed object for this project.',
     '',
-    'The object is a snapshot of the values at load time. Each property holds the value with the type shown below, and an optional item that is unset is $null. Composite values are JsonElement. Read a value from its property, or pipe the object to Select-Object. Call the command again to read values after the environment changes.',
+    'The object is a snapshot of the values at load time. Each property holds the value with the type shown below, and an optional item that is unset is $null (an unset optional composite value is an empty JsonElement whose ValueKind is Undefined). Composite values are JsonElement. Read a value from its property, or pipe the object to Select-Object. Call the command again to read values after the environment changes.',
     '',
     'If __VARLOCK_ENV is missing (the script wasn\'t started with varlock run), or a required key is absent, the command throws.',
     '',
@@ -134,7 +127,7 @@ export function generatePwshEnvSrc(
 ): string {
   const functionName = opts?.functionName === undefined ? 'Get-Env' : String(opts.functionName);
   if (!PWSH_FUNCTION_NAME.test(functionName)) {
-    throw new Error(`@generatePwshEnv - \`function\` must be a Verb-Noun PowerShell function name (got ${JSON.stringify(opts?.functionName)})`);
+    throw new Error(`@generatePwshEnv - \`functionName\` must be a Verb-Noun PowerShell function name (got ${JSON.stringify(opts?.functionName)})`);
   }
 
   // the namespace hashes the generated C#, so a changed schema compiles to a new type
@@ -143,6 +136,10 @@ export function generatePwshEnvSrc(
   const namespace = `Varlock.Pwsh_${typeId}`;
   const fullName = `${namespace}.Env`;
   const csharpSrc = generateCsharpEnvSrc(fields, { namespace, className: 'Env' });
+  // the C# is embedded in a single-quoted here-string, which ends at any line starting with '@
+  if (/^'@/m.test(csharpSrc)) {
+    throw new Error('@generatePwshEnv - generated C# contains a line starting with \'@, which would end the PowerShell here-string');
+  }
 
   // the properties are the ones the C# class declares, so the help matches the object
   const csharpTypes = csharpPropertyTypes(csharpSrc);

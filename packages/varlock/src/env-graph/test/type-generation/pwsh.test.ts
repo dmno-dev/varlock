@@ -62,9 +62,9 @@ describe('generatePwshEnvSrc', () => {
 
   test('rejects a function name that is not Verb-Noun', async () => {
     const { fields } = await loadFixtureFields();
-    expect(() => generatePwshEnvSrc(fields, { functionName: 'GetEnv' })).toThrow(/function/);
-    expect(() => generatePwshEnvSrc(fields, { functionName: 'Get-App Env' })).toThrow(/function/);
-    expect(() => generatePwshEnvSrc(fields, { functionName: 'Get-$(calc)' })).toThrow(/function/);
+    expect(() => generatePwshEnvSrc(fields, { functionName: 'GetEnv' })).toThrow(/functionName/);
+    expect(() => generatePwshEnvSrc(fields, { functionName: 'Get-App Env' })).toThrow(/functionName/);
+    expect(() => generatePwshEnvSrc(fields, { functionName: 'Get-$(calc)' })).toThrow(/functionName/);
   });
 
   test('help lists each property with its type and description', async () => {
@@ -94,6 +94,17 @@ describe('generatePwshEnvSrc', () => {
     expect(src).toContain('if ($PSVersionTable.PSVersion -lt [version]\'7.4\') {');
     expect(src).toContain('requires PowerShell 7.4 or later');
     expect(src).not.toContain('7.2');
+  });
+
+  test('a description starting with \'@ cannot end the here-string early', async () => {
+    const { fields } = await loadFixtureFields(outdent`
+      # @defaultSensitive=false
+      # ---
+      # '@ not the end
+      DB_HOST=localhost  # @required @public
+    `);
+    const src = generatePwshEnvSrc(fields);
+    expect(src.split('\n').filter((line) => line.startsWith('\'@'))).toEqual(['\'@']);
   });
 
   test('is registered as the generatePwshEnv decorator', () => {

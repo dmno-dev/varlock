@@ -15,7 +15,7 @@ The file is regenerated automatically on [`varlock load`](/reference/cli/load-an
 
 ## Reading values
 
-Dot-source the generated file, then call the loader function. The file uses `$PSScriptRoot` in your script to find it, so the path works from any directory:
+Dot-source the generated file, then call the loader function. Build the dot-source path from `$PSScriptRoot` so it works from any directory:
 
 ```powershell title="run.ps1"
 . "$PSScriptRoot/Env.ps1"
@@ -28,7 +28,7 @@ Write-Output "$($e.DbHost):$($e.DbPort)"
 varlock run -- pwsh ./run.ps1
 ```
 
-Each property holds the value with the type the schema declares: integers, decimals, and booleans are converted, and optional values that are unset come back as `$null`. Objects, arrays, and records come back as `JsonElement`, so read them with its methods (for example `(Get-Env).Cfg.GetProperty('a').GetInt64()`). The object is a snapshot taken when you call `Get-Env`, so call it again to read values after the environment changes. The first load in a session compiles the class, which takes a moment (about half a second in testing). Later loads of the same schema reuse it. To read a single value, select its property:
+Each property holds the value with the type the schema declares: integers, decimals, and booleans are converted, and optional values that are unset come back as `$null`. Objects, arrays, and records come back as `JsonElement` (an unset optional one is an empty `JsonElement` whose `ValueKind` is `Undefined`, not `$null`), so read them with its methods (for example `(Get-Env).Cfg.GetProperty('a').GetInt64()`). The object is a snapshot taken when you call `Get-Env`, so call it again to read values after the environment changes. The first load in a session compiles the class, which takes a moment (about half a second in testing). Later loads of the same schema reuse it. To read a single value, select its property:
 
 ```powershell
 $dbHost = (Get-Env).DbHost
