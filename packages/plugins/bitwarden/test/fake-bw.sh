@@ -9,6 +9,8 @@
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UNLOCKS_DIR="$SCRIPT_DIR/unlocks"
+# every `get` invocation is recorded the same way under `<dir>/gets/`
+GETS_DIR="$SCRIPT_DIR/gets"
 
 # When BITWARDENCLI_APPDATA_DIR is set (multi-account isolation), read that account's
 # config from the data dir and tag this account so tests can count unlocks per account.
@@ -23,6 +25,21 @@ fi
 if [ ! -f "$CONFIG_FILE" ]; then
   echo "fake bw: config file not found ($CONFIG_FILE)" >&2
   exit 1
+fi
+
+# With "detectOverlap": true, each process marks itself active for its lifetime and
+# records an overlap under `<dir>/overlaps/` if another fake `bw` is active at the same
+# time. Tests use this to check that `bw` calls are serialized.
+if grep -q '"detectOverlap":true' "$CONFIG_FILE"; then
+  ACTIVE_DIR="$SCRIPT_DIR/active"
+  mkdir -p "$ACTIVE_DIR" "$SCRIPT_DIR/overlaps"
+  # mark active first, then check after a pause, so two processes that start at the
+  # same moment still see each other
+  touch "$ACTIVE_DIR/$$"
+  trap 'rm -f "$ACTIVE_DIR/$$"' EXIT
+  sleep 0.1
+  if [ "$(ls -A "$ACTIVE_DIR" | wc -l)" -gt 1 ]; then touch "$SCRIPT_DIR/overlaps/$$"; fi
+  sleep 0.1
 fi
 
 case "$1" in
@@ -51,6 +68,8 @@ case "$1" in
       const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
       const items = cfg.items || {};
       const query = process.argv[1];
+      fs.mkdirSync('$GETS_DIR', { recursive: true });
+      fs.writeFileSync(require('path').join('$GETS_DIR', process.pid + '-' + process.hrtime.bigint()), '');
       // simulate a stale/locked session for the first get, then succeed (after a re-unlock)
       if (cfg.lockedUntilReunlock) {
         const marker = cfgPath + '.unlocked';
