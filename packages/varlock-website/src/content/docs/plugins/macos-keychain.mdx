@@ -20,7 +20,7 @@ See the [local encryption guide](/guides/local-encryption/) for more details.
 ## Features
 
 - **Built-in**: no plugin or extra dependency needed
-- **Biometric gating**: access is protected by Touch ID via Varlock's native daemon
+- **Biometric gating**: access is protected by Touch ID via Varlock's native daemon. An approval is reused within the same terminal session until it goes 5 minutes without use, and is cleared early by `varlock lock`, sleep, or screen lock
 - **Interactive picker**: use `keychain(prompt)` to browse and select items via a native dialog
 - **Auto-write-back**: prompt mode writes the resolved reference back to your config file
 - **Named or positional syntax** for quick or precise lookups

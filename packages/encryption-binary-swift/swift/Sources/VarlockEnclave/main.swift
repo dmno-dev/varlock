@@ -254,12 +254,16 @@ case "daemon":
         shutdownDaemon()
     }
 
+    sessionManager.onSessionsExpired = {
+        statusBarMenu?.refresh()
+    }
+
     server.onConnectionActivity = {
         sessionManager.noteIpcActivity()
     }
 
     // Handle IPC messages (sessionId is resolved from the peer's TTY or process tree)
-    server.messageHandler = { message, sessionId in
+    server.messageHandler = { message, sessionId, peerPid in
         guard let action = message["action"] as? String else {
             return ["error": "Missing action"]
         }
@@ -275,7 +279,10 @@ case "daemon":
             let keyId = (payload["keyId"] as? String) ?? defaultKeyId
 
             do {
-                let context = try sessionManager.getAuthenticatedContext(sessionId: sessionId)
+                let context = try sessionManager.getAuthenticatedContext(
+                    sessionId: sessionId,
+                    reason: authPromptReason(forPid: peerPid)
+                )
                 let decrypted = try SecureEnclaveManager.decrypt(
                     payload: ciphertext,
                     keyId: keyId,
@@ -387,7 +394,10 @@ case "daemon":
 
             // Password reads require biometric gate
             do {
-                _ = try sessionManager.getAuthenticatedContext(sessionId: sessionId)
+                _ = try sessionManager.getAuthenticatedContext(
+                    sessionId: sessionId,
+                    reason: authPromptReason(forPid: peerPid)
+                )
             } catch {
                 return ["error": error.localizedDescription]
             }
