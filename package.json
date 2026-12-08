@@ -81,7 +81,8 @@
     "form-data": ">=4.0.6",
     "js-yaml": ">=4.2.0",
     "proxy-addr": "^2.0.8",
-    "shell-quote": "^1.11.0"
+    "shell-quote": "^1.11.0",
+    "cross-spawn": "^7.1.0"
   },
   "catalog": {
     "@sindresorhus/is": "^7.2.0",
