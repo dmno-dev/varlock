@@ -7,6 +7,12 @@
 
 
 
+
+## 2.2.0
+<sub>2026-12-08</sub>
+
+- [#1348](https://github.com/dmno-dev/varlock/pull/1348)  *(minor)* - Add `mount` option to `@initHcpVault()` for KV v2 mounts whose path has more than one segment (e.g. `team-a/kv`)
+
 ## 2.1.2
 <sub>2026-10-09</sub>
 

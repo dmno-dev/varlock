@@ -5,6 +5,13 @@
 
 
 
+
+## 2.1.3
+<sub>2026-12-08</sub>
+
+- [#1310](https://github.com/dmno-dev/varlock/pull/1310)  *(patch)* Thanks [@rahulmangaldas](https://github.com/rahulmangaldas)!
+  Strip the Windows line ending (`\r\n`) from `dcli read` output, so resolved values no longer end in a stray carriage return on Windows
+
 ## 2.1.2
 <sub>2026-10-09</sub>
 

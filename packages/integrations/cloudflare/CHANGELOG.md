@@ -24,6 +24,12 @@
 
 
 
+
+## 1.6.5
+<sub>2026-12-08</sub>
+
+- *(patch)* Version bump from `@varlock/vite-integration` v1.5.7
+
 ## 1.6.4
 <sub>2026-11-13</sub>
 

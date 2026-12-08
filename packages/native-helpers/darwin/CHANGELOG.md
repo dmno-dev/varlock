@@ -9,6 +9,13 @@
 
 
 
+
+## 1.24.1
+<sub>2026-12-08</sub>
+
+- [#1333](https://github.com/dmno-dev/varlock/pull/1333)  *(patch)*
+  Touch ID unlocks now expire after 5 minutes of inactivity for `keychain()` reads too (previously they lasted until lock, sleep, or the daemon exiting). The prompt also names the project and, when detected, the AI agent making the request
+
 ## 1.24.0
 <sub>2026-10-29</sub>
 

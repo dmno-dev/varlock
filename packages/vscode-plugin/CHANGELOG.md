@@ -19,6 +19,13 @@
 
 
 
+
+## 0.5.2
+<sub>2026-12-08</sub>
+
+- [#1317](https://github.com/dmno-dev/varlock/pull/1317)  *(patch)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)!
+  Add a `jsonKey(source, path)` resolver that reads one key out of a JSON value, such as `jsonKey(exec(\`my-cli export --format=json\`), "AccessKeyId")`. Nested keys use dot-separated paths.
+
 ## 0.5.1
 <sub>2026-11-13</sub>
 
