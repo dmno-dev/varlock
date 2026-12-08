@@ -17,6 +17,15 @@ const DCLI_NOT_FOUND_RE = /not found|does not exist|no matching/i;
 /** How long to wait after SIGTERM before hard-killing and giving up on the child */
 const KILL_GRACE_MS = 2000;
 
+/**
+ * Remove the single line break dcli prints after a value. On Windows that is
+ * "\r\n"; elsewhere only "\n" is removed, so a value that really ends in "\r"
+ * is kept intact.
+ */
+export function stripDcliLineEnding(output: string, platform: NodeJS.Platform = process.platform): string {
+  return output.replace(platform === 'win32' ? /\r?\n$/ : /\n$/, '');
+}
+
 /** Thrown when a dcli call is killed by our timeout (or an external signal) */
 class DcliTimeoutError extends Error {
   constructor(detail: string) {
@@ -211,7 +220,7 @@ export class DashlanePluginInstance {
 
     try {
       const result = await this.execDcli(['read', dlUri]);
-      const value = result.replace(/\n$/, '');
+      const value = stripDcliLineEnding(result);
       this.cache.set(dlUri, value);
       return value;
     } catch (err) {

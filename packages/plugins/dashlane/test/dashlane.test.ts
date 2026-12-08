@@ -6,6 +6,7 @@ import {
 } from 'vitest';
 import outdent from 'outdent';
 import { pluginTest } from 'varlock/test-helpers';
+import { stripDcliLineEnding } from '../src/dashlane-instance';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_PATH = path.join(__dirname, '..');
@@ -119,6 +120,19 @@ describe('dashlane plugin', () => {
       dcliResponses: { 'dl://abc123/password': '  spaced-value  ' },
       schema: 'SECRET=dashlane("dl://abc123/password")',
       expectValues: { SECRET: '  spaced-value  ' },
+    }));
+
+    // the fake dcli prints "<response>\n", so this is "value\r\n" from dcli
+    test('keeps a trailing carriage return on non-Windows platforms', dlTest({
+      dcliResponses: { 'dl://abc123/password': 'value-ending-in-cr\r' },
+      schema: 'SECRET=dashlane("dl://abc123/password")',
+      expectValues: { SECRET: 'value-ending-in-cr\r' },
+    }));
+
+    test('keeps a carriage return inside the value', dlTest({
+      dcliResponses: { 'dl://abc123/password': 'a\rb' },
+      schema: 'SECRET=dashlane("dl://abc123/password")',
+      expectValues: { SECRET: 'a\rb' },
     }));
 
     test('multiple secrets in one schema', dlTest({
@@ -348,5 +362,22 @@ describe('dashlane plugin', () => {
       expect(item.validationState).toBe('error');
       expect(item.errors.some((e) => e.name === 'EmptyRequiredValueError')).toBe(true);
     });
+  });
+});
+
+describe('stripDcliLineEnding', () => {
+  test('strips CRLF on Windows', () => {
+    expect(stripDcliLineEnding('secret\r\n', 'win32')).toBe('secret');
+  });
+  test('strips LF on Windows', () => {
+    expect(stripDcliLineEnding('secret\n', 'win32')).toBe('secret');
+  });
+  test('only strips LF on other platforms', () => {
+    expect(stripDcliLineEnding('secret\n', 'linux')).toBe('secret');
+    expect(stripDcliLineEnding('secret\r\n', 'darwin')).toBe('secret\r');
+  });
+  test('removes only one line break and keeps inner carriage returns', () => {
+    expect(stripDcliLineEnding('a\rb\r\n\r\n', 'win32')).toBe('a\rb\r\n');
+    expect(stripDcliLineEnding('a\rb', 'win32')).toBe('a\rb');
   });
 });
