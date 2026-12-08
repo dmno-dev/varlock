@@ -610,6 +610,32 @@ function isInvalidSessionError(err: unknown): boolean {
 // attempt fails. The persistent cache key is namespaced per account the same way.
 const sessionUnlockInFlight = new Map<string, Promise<string>>();
 
+// Single-flight `bw get item` calls, keyed per account + session token + item query.
+// Several fields of one item (e.g. a secure note's custom fields) resolve in parallel,
+// and they all share one `bw get item` here rather than each spawning its own `bw`.
+// Including the token in the key means a re-unlock retry gets a fresh fetch instead of
+// reusing the one that failed on the stale token. Entries only live while in flight.
+const itemFetchInFlight = new Map<string, Promise<BwItem>>();
+
+// Every `bw` process reads and rewrites the CLI's single `data.json` (via lowdb, which
+// writes non-atomically). On Windows, concurrent processes collide on that file: writes
+// fail with EBUSY and readers can see it half-written, after which `bw` empties it
+// (logging the CLI out). So on Windows we run `bw get` calls one at a time per account.
+const SERIALIZE_BW_CALLS = process.platform === 'win32';
+const bwCallQueueTail = new Map<string, Promise<unknown>>();
+function runBwSerialized<T>(accountKey: string, fn: () => Promise<T>): Promise<T> {
+  if (!SERIALIZE_BW_CALLS) return fn();
+  // the stored tail never rejects, so one failed call does not block the ones after it
+  const prev = bwCallQueueTail.get(accountKey) ?? Promise.resolve();
+  const next = prev.then(fn);
+  const tail = next.then(() => undefined, () => undefined);
+  bwCallQueueTail.set(accountKey, tail);
+  tail.then(() => {
+    if (bwCallQueueTail.get(accountKey) === tail) bwCallQueueTail.delete(accountKey);
+  });
+  return next;
+}
+
 class BitwardenPasswordManagerInstance {
   /** optional manually-supplied session token (e.g. sessionToken=$BWP_SESSION) */
   sessionTokenResolver?: Resolver;
@@ -773,20 +799,37 @@ class BitwardenPasswordManagerInstance {
   }
 
   private async fetchField(itemQuery: string, field: string, token: string): Promise<string> {
-    const raw = await execBwCliCommand(
-      ['get', 'item', itemQuery, '--nointeraction'],
-      token,
-      { appDataDir: this.appDataDir },
-    );
-    let item: BwItem;
-    try {
-      item = JSON.parse(raw);
-    } catch {
-      throw new ResolutionError(`Failed to parse Bitwarden CLI response for item "${itemQuery}"`, {
-        tip: 'Make sure the `bw` CLI is working correctly and the item is a login/secure-note item',
+    const item = await this.fetchItem(itemQuery, token);
+    return extractBwItemField(item, field);
+  }
+
+  /** fetch an item via `bw get item`, sharing one in-flight call across concurrent callers */
+  private fetchItem(itemQuery: string, token: string): Promise<BwItem> {
+    const key = `${this.accountKey}\0${token}\0${itemQuery}`;
+    let inFlight = itemFetchInFlight.get(key);
+    if (!inFlight) {
+      // create + register synchronously (no await between get and set) to keep single-flight
+      inFlight = (async () => {
+        const raw = await runBwSerialized(this.accountKey, () => execBwCliCommand(
+          ['get', 'item', itemQuery, '--nointeraction'],
+          token,
+          { appDataDir: this.appDataDir },
+        ));
+        try {
+          return JSON.parse(raw) as BwItem;
+        } catch {
+          throw new ResolutionError(`Failed to parse Bitwarden CLI response for item "${itemQuery}"`, {
+            tip: 'Make sure the `bw` CLI is working correctly and the item is a login/secure-note item',
+          });
+        }
+      })();
+      itemFetchInFlight.set(key, inFlight);
+      const settled = inFlight;
+      settled.then(() => undefined, () => undefined).then(() => {
+        if (itemFetchInFlight.get(key) === settled) itemFetchInFlight.delete(key);
       });
     }
-    return extractBwItemField(item, field);
+    return inFlight;
   }
 }
 

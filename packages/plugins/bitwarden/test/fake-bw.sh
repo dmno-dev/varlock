@@ -9,6 +9,8 @@
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UNLOCKS_DIR="$SCRIPT_DIR/unlocks"
+# every `get` invocation is recorded the same way under `<dir>/gets/`
+GETS_DIR="$SCRIPT_DIR/gets"
 
 # When BITWARDENCLI_APPDATA_DIR is set (multi-account isolation), read that account's
 # config from the data dir and tag this account so tests can count unlocks per account.
@@ -51,6 +53,8 @@ case "$1" in
       const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
       const items = cfg.items || {};
       const query = process.argv[1];
+      fs.mkdirSync('$GETS_DIR', { recursive: true });
+      fs.writeFileSync(require('path').join('$GETS_DIR', process.pid + '-' + process.hrtime.bigint()), '');
       // simulate a stale/locked session for the first get, then succeed (after a re-unlock)
       if (cfg.lockedUntilReunlock) {
         const marker = cfgPath + '.unlocked';

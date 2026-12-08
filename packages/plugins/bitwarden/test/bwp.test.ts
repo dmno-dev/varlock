@@ -14,6 +14,7 @@ const FAKE_BIN_DIR = path.join(FIXTURES_DIR, 'bin');
 const FAKE_BW = path.join(FAKE_BIN_DIR, 'bw');
 const BW_CONFIG_PATH = path.join(FAKE_BIN_DIR, 'bw-config.json');
 const UNLOCKS_DIR = path.join(FAKE_BIN_DIR, 'unlocks');
+const GETS_DIR = path.join(FAKE_BIN_DIR, 'gets');
 
 /**
  * how many times the fake `bw unlock` has run (one file per invocation).
@@ -47,6 +48,15 @@ const ITEMS = {
   },
 };
 
+/** how many times the fake `bw get` has run (one file per invocation) */
+function countGets(): number {
+  try {
+    return fs.readdirSync(GETS_DIR).length;
+  } catch {
+    return 0;
+  }
+}
+
 type BwConfig = {
   sessionToken?: string;
   unlockError?: string;
@@ -60,6 +70,7 @@ function writeBwConfig(cfg: BwConfig) {
   // reset the "stale session" marker and unlock counter so each test starts fresh
   fs.rmSync(`${BW_CONFIG_PATH}.unlocked`, { force: true });
   fs.rmSync(UNLOCKS_DIR, { recursive: true, force: true });
+  fs.rmSync(GETS_DIR, { recursive: true, force: true });
   fs.writeFileSync(BW_CONFIG_PATH, JSON.stringify({ items: ITEMS, ...cfg }));
 }
 
@@ -206,6 +217,29 @@ describe('Bitwarden Password Manager (bwp)', () => {
     `,
     expectValues: { WORK_DB: 'db_user' },
   }));
+
+  // Regression (#1328): fields of one item resolve in parallel, and each used to spawn
+  // its own `bw get item`. On Windows those processes collide on the CLI's data.json.
+  // They must share a single `bw get item` call instead.
+  test('shares one bw get item across fields of the same item', bwpTest({}, {
+    schema: outdent`
+      # @plugin(${PLUGIN_PATH})
+      # @initBwp(masterPassword=$BW_PW)
+      # ---
+      # @sensitive
+      BW_PW=hunter2
+      DB_A=bwp("Production DB", field=username)
+      DB_B=bwp("Production DB", field=password)
+      DB_C=bwp("Production DB", field=uri)
+      DB_D=bwp("Production DB", field=api-key)
+    `,
+    expectValues: {
+      DB_A: 'db_user',
+      DB_B: 'super-secret-pw',
+      DB_C: 'https://db.example.com',
+      DB_D: 'cf-12345',
+    },
+  }, { afterResolve: () => expect(countGets()).toBe(1) }));
 
   // Regression: when many fields resolve in parallel against a stale session, the
   // re-unlock must be deduped into a SINGLE `bw unlock`. Each `bw unlock` invalidates
