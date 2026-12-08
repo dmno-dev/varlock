@@ -254,6 +254,10 @@ case "daemon":
         shutdownDaemon()
     }
 
+    sessionManager.onSessionsExpired = {
+        statusBarMenu?.refresh()
+    }
+
     server.onConnectionActivity = {
         sessionManager.noteIpcActivity()
     }

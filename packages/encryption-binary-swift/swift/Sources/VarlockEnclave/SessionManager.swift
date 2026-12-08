@@ -50,7 +50,12 @@ final class SessionManager {
     /// Called when the daemon should shut down due to inactivity
     var onDaemonTimeout: (() -> Void)?
 
+    /// Called (on the session queue) when idle sessions expire, so the menu bar
+    /// icon can update without waiting for the next request
+    var onSessionsExpired: (() -> Void)?
+
     private var daemonTimer: DispatchSourceTimer?
+    private var expiryTimer: DispatchSourceTimer?
 
     init() {
         setupSystemNotifications()
@@ -59,6 +64,7 @@ final class SessionManager {
 
     deinit {
         daemonTimer?.cancel()
+        expiryTimer?.cancel()
     }
 
     // MARK: - Public API
@@ -81,6 +87,7 @@ final class SessionManager {
             if let key = sessionId, let cached = contexts[key] {
                 if !cached.isExpired {
                     contexts[key]?.lastUsedAt = Date()
+                    scheduleExpiryTimer()
                     resetDaemonTimer()
                     return cached.context
                 }
@@ -129,6 +136,7 @@ final class SessionManager {
             // Unidentifiable callers get a fresh context every time.
             if let key = sessionId {
                 contexts[key] = CachedContext(context: context, lastUsedAt: Date())
+                scheduleExpiryTimer()
             }
             resetDaemonTimer()
 
@@ -143,6 +151,8 @@ final class SessionManager {
                 cached.context.invalidate()
             }
             contexts.removeAll()
+            expiryTimer?.cancel()
+            expiryTimer = nil
         }
     }
 
@@ -172,6 +182,31 @@ final class SessionManager {
     }
 
     // MARK: - Private
+
+    /// Schedules a timer for when the next cached session goes idle. Must be
+    /// called on `queue`.
+    private func scheduleExpiryTimer() {
+        expiryTimer?.cancel()
+        expiryTimer = nil
+        guard let oldest = contexts.values.map(\.lastUsedAt).min() else { return }
+
+        let delay = max(0, SessionManager.sessionIdleTimeout - Date().timeIntervalSince(oldest))
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + delay, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let expiredKeys = self.contexts.filter { $0.value.isExpired }.map(\.key)
+            for key in expiredKeys {
+                self.contexts.removeValue(forKey: key)?.context.invalidate()
+            }
+            self.scheduleExpiryTimer()
+            if !expiredKeys.isEmpty {
+                self.onSessionsExpired?()
+            }
+        }
+        timer.resume()
+        expiryTimer = timer
+    }
 
     private func resetDaemonTimer() {
         daemonTimer?.cancel()
