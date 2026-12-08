@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  mkdtempSync, writeFileSync, readFileSync, rmSync,
+  existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync,
 } from 'node:fs';
 
 import {
@@ -61,10 +61,30 @@ describe('buildSeatbeltProfile', () => {
     expect(profile).toContain('(deny mach-lookup (global-name-prefix "com.acme"))');
   });
 
+  test('also denies each prefix behind a Team ID label', () => {
+    // 1Password 8 registers `2BUA8C4S2C.com.1password.*`, which the bare prefix misses.
+    const profile = buildSeatbeltProfile({ denyPaths: [], denyMachPrefixes: ['com.1password'] });
+    expect(profile).toContain('(deny mach-lookup (global-name-regex #"^[A-Za-z0-9]+\\.com\\.1password"))');
+  });
+
+  test('never emits `{n}` quantifiers (SBPL regex silently fails to match them)', () => {
+    const profile = buildSeatbeltProfile({ denyPaths: [] });
+    expect(profile).not.toMatch(/global-name-regex[^\n]*\{/);
+  });
+
+  test('escapes regex metacharacters in prefixes and rejects quotes', () => {
+    const profile = buildSeatbeltProfile({ denyPaths: [], denyMachPrefixes: ['a.b+c'] });
+    expect(profile).toContain('#"^[A-Za-z0-9]+\\.a\\.b\\+c"');
+    expect(() => buildSeatbeltProfile({ denyPaths: [], denyMachPrefixes: ['a"b'] })).toThrow();
+  });
+
   test('defaults deny the user varlock dir and 1Password without explicit inputs', () => {
     const profile = buildSeatbeltProfile();
     expect(profile).toContain('(subpath "');
     expect(profile).toContain('(deny mach-lookup (global-name-prefix "com.1password"))');
+    expect(profile).toContain('(deny mach-lookup (global-name-regex #"^[A-Za-z0-9]+\\.com\\.1password"))');
+    expect(profile).toContain('(deny mach-lookup (global-name-prefix "com.agilebits"))');
+    expect(profile).toContain('(deny mach-lookup (global-name-regex #"^[A-Za-z0-9]+\\.com\\.agilebits"))');
   });
 
   test('baseline denies the keychain daemons (exact global-name) but NOT trustd', () => {
@@ -193,6 +213,25 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec jail (integration)'
       allowedServer.close();
       rmSync(shortBase, { recursive: true, force: true });
     }
+  });
+
+  // Uses the system python's ctypes to call bootstrap_look_up directly, so we can
+  // observe the mach-lookup deny without needing 1Password installed.
+  const PYTHON = '/usr/bin/python3';
+  test.skipIf(!existsSync(PYTHON))('the Team ID regex deny is honored by sandbox-exec', () => {
+    const lookupScript = [
+      'import ctypes, sys',
+      "lib = ctypes.CDLL('/usr/lib/libSystem.dylib')",
+      "bp = ctypes.c_uint.in_dll(lib, 'bootstrap_port')",
+      'port = ctypes.c_uint(0)',
+      'print(lib.bootstrap_look_up(bp, sys.argv[1].encode(), ctypes.byref(port)))',
+    ].join('\n');
+    const lookup = (profile: string, name: string) => runSandboxed(profile, PYTHON, ['-I', '-c', lookupScript, name]).stdout.trim();
+    // `com.apple.trustd` always exists. A prefix of `apple.trustd` does not match it
+    // via `global-name-prefix`, only via the `<label>.` regex, so a denied lookup
+    // here proves the regex form actually bites (1100 = BOOTSTRAP_NOT_PRIVILEGED).
+    expect(lookup(buildSeatbeltProfile({ denyPaths: [], denyMachPrefixes: [] }), 'com.apple.trustd')).toBe('0');
+    expect(lookup(buildSeatbeltProfile({ denyPaths: [], denyMachPrefixes: ['apple.trustd'] }), 'com.apple.trustd')).toBe('1100');
   });
 
   test('denies reads of a fenced credential dir', () => {
