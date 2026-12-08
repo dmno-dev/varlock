@@ -36,6 +36,30 @@
 
 
 
+
+## 1.26.0
+<sub>2026-12-08</sub>
+
+- [#1321](https://github.com/dmno-dev/varlock/pull/1321)  *(minor)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)!
+  `varlock encrypt` now writes only the encrypted `varlock(...)` value to stdout (prompts and status messages go to stderr), so its output can be captured or appended to a file. Add `--key NAME` to output `NAME=varlock(...)`.
+- [#1317](https://github.com/dmno-dev/varlock/pull/1317)  *(minor)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)!
+  Add a `jsonKey(source, path)` resolver that reads one key out of a JSON value, such as `jsonKey(exec(\`my-cli export --format=json\`), "AccessKeyId")`. Nested keys use dot-separated paths.
+- [#1314](https://github.com/dmno-dev/varlock/pull/1314)  *(minor)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)! - Added @generatePwshEnv to generate a typed PowerShell module that loads the injected env blob.
+- [#1306](https://github.com/dmno-dev/varlock/pull/1306)  *(patch)*
+  Speed up the response leak scan on large compressed (gzip/br/zstd) responses by decompressing each chunk once instead of re-decompressing the whole response on every write
+- [#1341](https://github.com/dmno-dev/varlock/pull/1341)  *(patch)*
+  Security fix: `proxy run --sandbox` on macOS now blocks the 1Password desktop app's Team ID prefixed services, so a sandboxed `op` can no longer read 1Password items
+- [#1316](https://github.com/dmno-dev/varlock/pull/1316)  *(patch)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)!
+  Strip a trailing CRLF from `exec()` output, not only LF. Previously a Windows command's line ending left a stray carriage return in the value.
+- [#1315](https://github.com/dmno-dev/varlock/pull/1315)  *(patch)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)!
+  Skip keys whose names clash with members of the generated C# class (for example LOAD or GET_TYPE). Previously the generated module failed to compile; now those keys are left out and listed in the file header.
+- [#1343](https://github.com/dmno-dev/varlock/pull/1343)  *(patch)*
+  Fix the generated C# module failing to compile when a key is named like a System type it uses (for example ENVIRONMENT or CONVERT).
+- [#1345](https://github.com/dmno-dev/varlock/pull/1345)  *(patch)*
+  Fix `varlock proxy` serving expired TLS certs after running for 3 days: per-host certs are now re-minted before they expire, and the session CA now lasts 10 years (like a persisted CA) instead of 3 days
+- [#1350](https://github.com/dmno-dev/varlock/pull/1350)  *(patch)*
+  `varlock load --format env` now single-quotes string values, so values containing `$` are no longer expanded by Docker Compose and other dotenv readers
+
 ## 1.25.0
 <sub>2026-11-13</sub>
 

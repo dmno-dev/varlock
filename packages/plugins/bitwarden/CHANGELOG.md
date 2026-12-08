@@ -6,6 +6,13 @@
 
 
 
+
+## 2.0.4
+<sub>2026-12-08</sub>
+
+- [#1349](https://github.com/dmno-dev/varlock/pull/1349)  *(patch)*
+  bwp() now shares one `bw get item` call across fields of the same item, and runs `bw` calls one at a time on Windows so they no longer collide on the CLI data file
+
 ## 2.0.3
 <sub>2026-11-13</sub>
 

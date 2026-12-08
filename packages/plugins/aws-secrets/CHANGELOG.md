@@ -9,6 +9,14 @@
 
 
 
+
+## 1.3.1
+<sub>2026-12-08</sub>
+
+- [#1317](https://github.com/dmno-dev/varlock/pull/1317)  *(patch)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)! - No change in behavior. The JSON key lookup moved to a shared module.
+- [#1346](https://github.com/dmno-dev/varlock/pull/1346)  *(patch)* Thanks [@app/pullfrog](https://github.com/app/pullfrog)!
+  Preserve AWS SDK authentication error messages when using named profiles or explicit credentials, including expired SSO session guidance. Expired SSO tokens and errors that mention credentials are now reported as authentication failures.
+
 ## 1.3.0
 <sub>2026-11-13</sub>
 

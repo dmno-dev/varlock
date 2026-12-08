@@ -18,6 +18,13 @@
 
 
 
+
+## 1.5.7
+<sub>2026-12-08</sub>
+
+- [#1338](https://github.com/dmno-dev/varlock/pull/1338)  *(patch)*
+  Fix client init code (`ENV` missing-key errors and the public dynamic key allow-list) not being injected in builds that use `index.html` as the entry, and make it run before the entry's imports so modules that read `ENV` at load time are covered too
+
 ## 1.5.6
 <sub>2026-11-13</sub>
 
