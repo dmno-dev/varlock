@@ -821,6 +821,18 @@ See https://varlock.dev/integrations/vite/ for more details.
         return { build: { rollupOptions: { external: ['cloudflare:workers'] } } };
       }
     },
+    // vite 6+: per-environment config
+    configEnvironment(name, config, env) {
+      // Server environments that bundle all their deps in dev (e.g. workerd via
+      // the Cloudflare vite plugin, which SvelteKit's Cloudflare adapter uses)
+      // run dep discovery. Without this, varlock's runtime entrypoints are only
+      // discovered on the first request, and the re-optimize + reload that
+      // follows fails that request. `varlock/init` is imported by the SSR init
+      // module, `varlock/env` by app code.
+      if (env.command !== 'serve' || name === 'client') return;
+      if (config.resolve?.noExternal !== true || config.optimizeDeps?.noDiscovery) return;
+      return { optimizeDeps: { include: ['varlock/init', 'varlock/env'] } };
+    },
     // hook to observe/modify config after it is resolved
     async configResolved(config) {
       debug('vite plugin - configResolved fn called');
