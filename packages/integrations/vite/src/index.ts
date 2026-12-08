@@ -560,6 +560,20 @@ export function buildVarlockSsrInitCode(opts: VarlockSsrInitCodeOptions = {}): s
 // consumer's — causing spurious type errors. Since Vite's `plugins` config
 // is loosely typed, this is functionally equivalent.
 const VARLOCK_INIT_MODULE_ID = '\0varlock-ssr-init';
+/**
+ * Client counterpart of the SSR init module, imported first from client entries
+ * (including HTML entries). Being a side-effect-only import with no deps of its
+ * own, it is evaluated before the entry's other imports, so modules that read
+ * `ENV` at load time already see the init globals.
+ */
+const VARLOCK_CLIENT_INIT_MODULE_SPECIFIER = 'virtual:varlock-client-init';
+const VARLOCK_CLIENT_INIT_MODULE_ID = `\0${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}`;
+/**
+ * A client init global, read by the varlock runtime module that relies on it.
+ * Any other module mentioning it just gains a harmless import of the init module.
+ */
+const CLIENT_INIT_GLOBAL_MARKER = '__varlockThrowOnMissingKeys';
+const ESM_SCRIPT_EXTS = ['js', 'mjs', 'ts', 'mts', 'jsx', 'tsx'];
 
 /**
  * The statement in react-server-dom-*-server.*.development.js that installs React's dev-only
@@ -664,6 +678,16 @@ export function varlockVitePlugin(
     }
   }
 
+  /** statements that set up the varlock runtime in client (browser) code */
+  function buildClientInitCode(isDev: boolean) {
+    const lines = ['globalThis.__varlockThrowOnMissingKeys = true;'];
+    if (isDev) {
+      lines.push(`globalThis.__varlockValidKeys = ${JSON.stringify(Object.keys(varlockLoadedEnv?.config || {}))};`);
+    }
+    lines.push(`globalThis.__varlockPublicDynamicKeys = ${JSON.stringify(publicDynamicKeys)};`);
+    return lines;
+  }
+
   const lifecyclePlugin = {
     name: 'varlock-dev-key-lifecycle',
     enforce: 'pre',
@@ -683,11 +707,16 @@ export function varlockVitePlugin(
 
     resolveId(id) {
       if (id === VARLOCK_INIT_MODULE_ID) return id;
+      if (id === VARLOCK_CLIENT_INIT_MODULE_SPECIFIER) return VARLOCK_CLIENT_INIT_MODULE_ID;
     },
     load(id) {
       if (id === VARLOCK_INIT_MODULE_ID) {
         // `this.environment` exists in vite 6+ (environments API)
         return buildInitModuleCode(this.environment?.name);
+      }
+      if (id === VARLOCK_CLIENT_INIT_MODULE_ID) {
+        const isDevEnv = this.environment ? this.environment.mode === 'dev' : isDevCommand;
+        return buildClientInitCode(isDevEnv).join('\n');
       }
     },
 
@@ -792,6 +821,18 @@ See https://varlock.dev/integrations/vite/ for more details.
         return { build: { rollupOptions: { external: ['cloudflare:workers'] } } };
       }
     },
+    // vite 6+: per-environment config
+    configEnvironment(name, config, env) {
+      // Server environments that bundle all their deps in dev (e.g. workerd via
+      // the Cloudflare vite plugin, which SvelteKit's Cloudflare adapter uses)
+      // run dep discovery. Without this, varlock's runtime entrypoints are only
+      // discovered on the first request, and the re-optimize + reload that
+      // follows fails that request. `varlock/init` is imported by the SSR init
+      // module, `varlock/env` by app code.
+      if (env.command !== 'serve' || name === 'client') return;
+      if (config.resolve?.noExternal !== true || config.optimizeDeps?.noDiscovery) return;
+      return { optimizeDeps: { include: ['varlock/init', 'varlock/env'] } };
+    },
     // hook to observe/modify config after it is resolved
     async configResolved(config) {
       debug('vite plugin - configResolved fn called');
@@ -863,6 +904,42 @@ See https://varlock.dev/integrations/vite/ for more details.
       }
       if (vitePluginOptions?.ssrEntryModuleIds?.includes(id)) isEntry = true;
 
+      // When the build input is an HTML file (a standard SPA), the HTML module is
+      // the entry and the scripts it loads are not, so none of them passes the
+      // check above. Vite turns the HTML into a JS module that imports those
+      // scripts, so import the client init from it, ahead of everything else.
+      // (In dev the HTML is never transformed; the first-module check covers it.)
+      if (!isEntry && !isDevEnv && !options?.ssr && fileExt === 'html') {
+        let isHtmlEntry = false;
+        try {
+          isHtmlEntry = !!this.getModuleInfo(id)?.isEntry;
+        } catch {
+          // ignore - see above
+        }
+        if (isHtmlEntry) {
+          debug(`detected html entry: ${id}`);
+          magicString ||= new MagicString(code);
+          magicString.prepend(`import '${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}';\n`);
+        }
+      }
+
+      // Entry injection alone does not guarantee order in builds: custom chunking
+      // (e.g. `manualChunks`) can move a module that reads ENV at load time into
+      // a chunk that evaluates before the entry chunk's body. So the varlock
+      // runtime module that reads the init globals also imports the init module,
+      // making it a dependency of every ENV read. Matched on the code because
+      // that module lives in a hashed chunk of the varlock package. (Dev serves
+      // unbundled ESM, where the entry import already runs first.) CommonJS is
+      // skipped, since an ESM import would break it.
+      if (
+        !isDevEnv && !options?.ssr && id !== VARLOCK_CLIENT_INIT_MODULE_ID
+        && ESM_SCRIPT_EXTS.includes(fileExt) && code.includes(CLIENT_INIT_GLOBAL_MARKER)
+      ) {
+        debug(`importing client init from varlock runtime: ${id}`);
+        magicString ||= new MagicString(code);
+        magicString.prepend(`import '${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}';\n`);
+      }
+
       // React's dev-only RSC console replay (react-server-dom-*-server.*.development.js) wraps
       // every console method when it loads and serializes the ORIGINAL call args into the
       // flight stream, so the browser devtools can show server logs. It loads after our init
@@ -898,16 +975,10 @@ See https://varlock.dev/integrations/vite/ for more details.
           // initVarlockEnv() runs before any user modules.
           injectCode.push(`import '${VARLOCK_INIT_MODULE_ID}';`);
         } else {
-          // Client entry
-          injectCode.push('globalThis.__varlockThrowOnMissingKeys = true;');
-          if (isDevEnv) {
-            injectCode.push(
-              `globalThis.__varlockValidKeys = ${JSON.stringify(Object.keys(varlockLoadedEnv?.config || {}))};`,
-            );
-          }
-          injectCode.push(
-            `globalThis.__varlockPublicDynamicKeys = ${JSON.stringify(publicDynamicKeys)};`,
-          );
+          // Client entry: same approach as SSR. Setting the globals inline at
+          // the top of the entry would run them only after all of the entry's
+          // imports have evaluated, too late for modules reading ENV on load.
+          injectCode.push(`import '${VARLOCK_CLIENT_INIT_MODULE_SPECIFIER}';`);
         }
 
         injectCode.push('// -------- ');

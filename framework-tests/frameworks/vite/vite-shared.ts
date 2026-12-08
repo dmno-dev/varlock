@@ -149,11 +149,60 @@ export function defineViteTests(
             shouldNotContain: ['public-dynamic-value', 'super-secret-value'],
           },
           {
+            // index.html is the build input, so the script it loads is not a
+            // rollup entry; the client init must still be injected (issue #1337)
+            description: 'client init code is injected for an HTML entry',
+            fileGlob: 'dist/assets/*.js',
+            shouldContain: [
+              // minified output, so no spaces around `=`
+              '__varlockThrowOnMissingKeys=',
+              '__varlockPublicDynamicKeys=[',
+            ],
+          },
+          {
             description: 'static public var is still replaced',
             fileGlob: 'dist/assets/*.js',
             shouldContain: ['public-test-value'],
           },
         ],
+      });
+
+      // The client init must run before the entry's imports evaluate, so a
+      // module that reads ENV at load time already gets missing-key errors.
+      // In the bundle, the init globals must come before that module's code.
+      const loadTimeInitOrder = {
+        description: 'client init runs before modules imported by the entry',
+        fileGlob: 'dist/assets/*.js',
+        shouldMatch: [/__varlockThrowOnMissingKeys=[\s\S]*LOAD_TIME_MISSING_KEY/],
+      };
+      for (const [entryLabel, viteConfig] of [
+        ['HTML entry', 'vite-configs/vite.config.ts'],
+        ['JS entry', 'vite-configs/vite.config.js-input.ts'],
+      ]) {
+        viteEnv.describeScenario(`client init runs before entry imports (${entryLabel})`, {
+          command: 'vite build',
+          templateFiles: {
+            'vite.config.ts': viteConfig,
+            'index.html': 'html/basic.html',
+            'src/main.ts': 'pages/load-time-env-page.ts',
+            'src/load-time-env.ts': 'pages/load-time-env-module.ts',
+          },
+          fileAssertions: [loadTimeInitOrder],
+        });
+      }
+
+      // With custom chunking, the module reading ENV can end up in a chunk that
+      // evaluates before the entry chunk, so the init must travel with the
+      // varlock runtime into that chunk rather than relying on the entry.
+      viteEnv.describeScenario('client init runs before entry imports (manualChunks)', {
+        command: 'vite build',
+        templateFiles: {
+          'vite.config.ts': 'vite-configs/vite.config.manual-chunks.ts',
+          'index.html': 'html/basic.html',
+          'src/main.ts': 'pages/load-time-env-page.ts',
+          'src/load-time-env.ts': 'pages/load-time-env-module.ts',
+        },
+        fileAssertions: [{ ...loadTimeInitOrder, fileGlob: 'dist/assets/reader-*.js' }],
       });
     });
 
