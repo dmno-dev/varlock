@@ -23,6 +23,7 @@ varlock encrypt [options]
 
 **Options:**
 - `--file`:    Path to a `.env` file; encrypts all sensitive plaintext values in-place
+- `--key`:     Output `KEY=varlock(...)` instead of just the `varlock(...)` value (single-value mode only)
 
 **Examples:**
 ```bash
@@ -33,13 +34,28 @@ varlock encrypt
 printf '%s' "$SECRET" | varlock encrypt
 varlock encrypt < secret.txt
 
+# Output a full KEY=value line
+varlock encrypt --key API_KEY
+
 # Encrypt all sensitive plaintext values in a .env file
 varlock encrypt --file .env.local
 ```
 
-In single-value mode, you'll either be prompted to enter a value (hidden input) or the value will be read from stdin when piped. The encrypted output is printed for you to copy into your `.env.local` file:
+In single-value mode, you'll either be prompted to enter a value (hidden input) or the value will be read from stdin when piped. Only the encrypted value is written to stdout:
 ```
-SOME_SENSITIVE_KEY=varlock("local:<encrypted>")
+varlock("local:<encrypted>")
+```
+
+With `--key API_KEY`, the output is a full line you can paste or append to a file:
+```
+API_KEY=varlock("local:<encrypted>")
+```
+
+The prompt and status messages go to stderr, so you can capture stdout directly, with either piped or interactive input:
+
+```bash
+printf '%s' "$SECRET" | varlock encrypt --key API_KEY >> .env.local
+echo "DB_PASSWORD=$(varlock encrypt)" >> .env.local
 ```
 
 :::tip

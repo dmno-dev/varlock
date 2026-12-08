@@ -61,6 +61,8 @@ Use [`varlock encrypt`](/reference/cli/encryption/#encrypt) to create encrypted 
 ```bash
 # Interactive: encrypt a single value
 varlock encrypt
+# Append an encrypted KEY=value line to a file
+printf '%s' "$SECRET" | varlock encrypt --key API_KEY >> .env.local
 # Batch: encrypt all sensitive plaintext values in .env.local
 varlock encrypt --file .env.local
 ```

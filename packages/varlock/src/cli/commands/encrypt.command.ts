@@ -105,6 +105,17 @@ async function encryptFile(keyId: string, filePath: string) {
 }
 
 export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) => {
+  const filePath = ctx.values.file;
+  const itemKey = ctx.values.key;
+  if (filePath && itemKey) {
+    throw new CliExitError('--key is only available when encrypting a single value, not with --file');
+  }
+  if (itemKey && !/^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(itemKey)) {
+    throw new CliExitError(`Invalid key name: ${itemKey}`);
+  }
+
+  // Status messages and prompts go to stderr so stdout carries only the encrypted value
+  const log = (message = '') => console.error(message);
   const keyId = String(ctx.values['key-id'] || 'varlock-default');
   const backend = localEncrypt.getBackendInfo();
 
@@ -117,7 +128,7 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
     );
   }
 
-  console.log(`Using ${backend.type} backend (${backend.hardwareBacked ? 'hardware-backed' : 'file-based'})`);
+  log(`Using ${backend.type} backend (${backend.hardwareBacked ? 'hardware-backed' : 'file-based'})`);
 
   // Hardware-backed but no presence gate → decryption is unattended (headless/CI hosts).
   if (backend.hardwareBacked && !backend.biometricAvailable) {
@@ -127,13 +138,11 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
     } else if (process.platform === 'win32' || process.env.WSL_DISTRO_NAME) {
       platformHint = '\nConfigure Windows Hello to require fingerprint/PIN on interactive decrypts.';
     }
-    console.log(
+    log(
       '\nNote: no presence gate is configured, so values decrypt unattended (suitable for headless/CI hosts).'
       + `\nThis protects secrets at rest, but not against a process already running as your user.${platformHint}`,
     );
   }
-
-  const filePath = ctx.values.file;
 
   // --file mode: encrypt all sensitive plaintext values in a .env file
   if (filePath) {
@@ -143,7 +152,7 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
 
   // Single-value mode — read from stdin if piped, otherwise prompt interactively.
   // Avoids putting secrets in shell history (e.g. `echo $SECRET | varlock encrypt`).
-  console.log('');
+  log('');
 
   let ciphertext: string;
 
@@ -175,7 +184,11 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
     }
     ciphertext = result;
   } else {
-    const prompted = await password({ message: 'Enter the value you want to encrypt', hint: 'for multi-line values, pipe via stdin' });
+    const prompted = await password({
+      message: 'Enter the value you want to encrypt',
+      hint: 'for multi-line values, pipe via stdin',
+      output: process.stderr,
+    });
     if (isCancel(prompted)) return gracefulExit();
     try {
       ciphertext = await localEncrypt.encryptValue(prompted, keyId);
@@ -187,6 +200,11 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
     }
   }
 
-  console.log('\nCopy this into your .env.local file and rename the key appropriately:\n');
-  console.log(`SOME_SENSITIVE_KEY=varlock("local:${ciphertext}")`);
+  const encryptedValue = `varlock("local:${ciphertext}")`;
+  if (process.stdout.isTTY) {
+    log(itemKey
+      ? '\nCopy this into your .env.local file:\n'
+      : '\nUse this as the value of a key in your .env.local file (e.g. MY_KEY=varlock(...)):\n');
+  }
+  process.stdout.write(`${itemKey ? `${itemKey}=` : ''}${encryptedValue}\n`);
 };
