@@ -19,6 +19,9 @@ class MockClient {
 class MockCommand {}
 
 beforeAll(() => {
+  if (!fs.existsSync(path.join(PLUGIN_PATH, 'plugin.cjs'))) {
+    throw new Error('dist-test/plugin.cjs is missing. Run `bun run build:test` first (or use `bun run test:ci`)');
+  }
   fs.writeFileSync(
     path.join(PLUGIN_PATH, 'package.json'),
     JSON.stringify({ exports: { './plugin': './plugin.cjs' } }),
@@ -54,7 +57,7 @@ afterEach(() => {
 });
 
 afterAll(() => {
-  fs.unlinkSync(path.join(PLUGIN_PATH, 'package.json'));
+  fs.rmSync(path.join(PLUGIN_PATH, 'package.json'), { force: true });
   for (const [modulePath, original] of originalModules) {
     if (original) testRequire.cache[modulePath] = original;
     else delete testRequire.cache[modulePath];
@@ -93,5 +96,47 @@ describe.each([
       ? 'Verify that your AWS credentials are valid and have the required permissions'
       : 'Verify your AWS credentials are configured correctly');
     expect(send).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe.each([
+  { service: 'Secrets Manager', resolver: 'awsSecret("my-secret")' },
+  { service: 'Parameter Store', resolver: 'awsParam("/my-parameter")' },
+])('$service authentication error detection', ({ resolver }) => {
+  const resolverName = resolver.split('(')[0];
+
+  async function getError(sdkError: Error) {
+    send.mockRejectedValue(sdkError);
+    const graph = await pluginTest({
+      schema: [
+        `# @plugin(${PLUGIN_PATH})`,
+        '# @initAws(region=ap-southeast-2, profile=my-sso-profile)',
+        '# ---',
+        `SECRET=${resolver}`,
+      ].join('\n'),
+      expectValues: { SECRET: Error },
+    })();
+    const errors = graph!.configSchema.SECRET.errors.filter((err) => !err.isWarning);
+    expect(errors).toHaveLength(1);
+    return errors[0];
+  }
+
+  test('treats an expired SSO token (TokenProviderError) as an auth error', async () => {
+    const sdkMessage = 'The SSO session token associated with profile=my-sso-profile was found but it is expired.';
+    const err = await getError(Object.assign(new Error(sdkMessage), { name: 'TokenProviderError' }));
+    expect(err.message).toBe(`${resolverName}(): Authentication failed with provided credentials`);
+    expect(err.tip).toContain(sdkMessage);
+  });
+
+  test('treats a generic error mentioning credentials as an auth error', async () => {
+    const sdkMessage = 'Could not load credentials from any providers';
+    const err = await getError(new Error(sdkMessage));
+    expect(err.message).toBe(`${resolverName}(): Authentication failed with provided credentials`);
+    expect(err.tip).toContain(sdkMessage);
+  });
+
+  test('omits an empty SDK message from the tip', async () => {
+    const err = await getError(Object.assign(new Error(''), { name: 'CredentialsProviderError' }));
+    expect(err.tip).toBe('Verify that your AWS credentials are valid and have the required permissions');
   });
 });

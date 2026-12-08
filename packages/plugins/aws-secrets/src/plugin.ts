@@ -56,6 +56,15 @@ const FIX_AUTH_TIP = [
   '  5. Use IAM roles (if running on AWS infrastructure)',
 ].join('\n');
 
+// Credential provider errors (CredentialsProviderError), SSO token expiry (TokenProviderError),
+// and generic errors that mention credentials all count as authentication failures
+function isAwsAuthError(errorName: string, message: string | undefined, httpStatusCode: number | undefined) {
+  return errorName.includes('Credential')
+    || errorName === 'TokenProviderError'
+    || !!message?.toLowerCase().includes('credentials')
+    || httpStatusCode === 401;
+}
+
 interface OidcCredentials {
   accessKeyId: string;
   secretAccessKey: string;
@@ -347,9 +356,7 @@ class AwsPluginInstance {
           '  - Partial ARN: "name-AbCdEf"',
         ].join('\n');
       } else if (
-        errorName.includes('Credential')
-        || errorMessage.includes('credentials')
-        || errorCode === 401
+        isAwsAuthError(errorName, err.message, errorCode)
       ) {
         // Check if we're using explicit credentials or default chain
         if (!this.accessKeyId && !this.profile) {
@@ -357,13 +364,13 @@ class AwsPluginInstance {
           errorTip = [
             err.message,
             FIX_AUTH_TIP,
-          ].join('\n');
+          ].filter(Boolean).join('\n');
         } else {
           errorMessage = 'Authentication failed with provided credentials';
           errorTip = [
             err.message,
             'Verify that your AWS credentials are valid and have the required permissions',
-          ].join('\n');
+          ].filter(Boolean).join('\n');
         }
       } else if (err.message) {
         errorMessage = `AWS Secrets Manager error: ${err.message}`;
@@ -446,9 +453,7 @@ class AwsPluginInstance {
           '}',
         ].join('\n');
       } else if (
-        errorName.includes('Credential')
-        || errorMessage.includes('credentials')
-        || errorCode === 401
+        isAwsAuthError(errorName, err.message, errorCode)
       ) {
         // Check if we're using explicit credentials or default chain
         if (!this.accessKeyId && !this.profile) {
@@ -456,13 +461,13 @@ class AwsPluginInstance {
           errorTip = [
             err.message,
             FIX_AUTH_TIP,
-          ].join('\n');
+          ].filter(Boolean).join('\n');
         } else {
           errorMessage = 'Authentication failed with provided credentials';
           errorTip = [
             err.message,
             'Verify that your AWS credentials are valid and have the required permissions',
-          ].join('\n');
+          ].filter(Boolean).join('\n');
         }
       } else if (err.message) {
         errorMessage = `AWS Parameter Store error: ${err.message}`;
