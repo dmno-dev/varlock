@@ -553,6 +553,12 @@ export const RESOLVERS: Array<ResolverInfo> = [
     insertText: 'domainFromUrl(${1:$$URL_KEY})',
   },
   {
+    name: 'jsonKey',
+    summary: 'Reads one key out of a JSON value.',
+    documentation: 'Takes JSON text (or a resolver that produces it) and a dot-separated path, e.g. `jsonKey($CREDS, "db.host")`. An exact top-level key wins over a dot path. Object and array results come back as JSON text.',
+    insertText: 'jsonKey(${1:$$JSON_KEY}, "${2:key}")',
+  },
+  {
     name: 'generateOtp',
     summary: 'Generates a time-based one-time password (TOTP) code.',
     documentation: 'Takes the base32 seed or an `otpauth://totp/...` URI. Options: `digits`, `period` (seconds), `algorithm`, `encoding`.',
