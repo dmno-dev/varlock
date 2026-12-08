@@ -134,6 +134,29 @@ describe('generateCsharpEnvSrc', () => {
     expect(src).toContain('Keys omitted from this typed module (not valid identifiers): _2FA_SECRET');
     expect(src).toContain('"_2FA_SECRET"');
   });
+
+  test('keys named like System types do not shadow the calls Load() makes', async () => {
+    const { fields } = await loadFixtureFields(outdent`
+      # @defaultSensitive=false
+      # ---
+      ENVIRONMENT=prod     # @required @public
+      CONVERT=a            # @required @public
+      ENCODING=b           # @required @public
+      JSON_DOCUMENT=c      # @required @public
+      JSON_VALUE_KIND=d    # @required @public
+      STRING_COMPARISON=e  # @required @public
+    `);
+    const src = generateCsharpEnvSrc(fields);
+    expect(src).toContain('public required string Environment { get; init; }');
+    expect(src).toContain('public required string JsonDocument { get; init; }');
+    expect(src).not.toContain('Keys omitted');
+    // every static call on these types is fully qualified, so the property/local can't shadow it
+    for (const t of ['Environment', 'Convert', 'Encoding', 'JsonDocument', 'JsonValueKind', 'StringComparison', 'JsonSerializer']) {
+      expect(src).not.toMatch(new RegExp(`(?<![.:\\w])${t}\\.`));
+    }
+    expect(src).toContain('global::System.Environment.GetEnvironmentVariable("__VARLOCK_ENV")');
+  });
+
   test('composite (array/object) types surface as JsonElement', async () => {
     const { fields } = await loadFixtureFields(COMPOSITE_TYPE_FIXTURE);
     const src = generateCsharpEnvSrc(fields);
