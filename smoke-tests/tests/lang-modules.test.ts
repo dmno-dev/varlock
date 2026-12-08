@@ -65,4 +65,19 @@ describe('generated language modules compile and run', () => {
     expect(result.output).toContain('OK');
     expect(result.exitCode).toBe(0);
   }, 300_000);
+
+  test.skipIf(!hasTool('pwsh'))('PowerShell module compiles and runs', () => {
+    const result = varlockRun(['pwsh', '-NoProfile', '-NonInteractive', '-File', 'main.ps1'], { cwd: 'smoke-test-lang-pwsh' });
+    expect(result.output).toContain('OK');
+    expect(result.exitCode).toBe(0);
+  }, 120_000);
+
+  test.skipIf(!hasTool('pwsh'))('PowerShell module decrypts an @encryptInjectedEnv blob', () => {
+    const result = runVarlock(
+      ['run', '--inject', 'blob', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-File', 'main.ps1'],
+      { cwd: 'smoke-test-lang-pwsh-encrypted' },
+    );
+    expect(result.output).toContain('OK');
+    expect(result.exitCode).toBe(0);
+  }, 120_000);
 });

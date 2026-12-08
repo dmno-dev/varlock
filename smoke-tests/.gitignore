@@ -16,6 +16,8 @@ smoke-test-lang-php/Env.php
 smoke-test-lang-java/src/main/java/Env.java
 smoke-test-lang-csharp/Env.cs
 smoke-test-lang-csharp-encrypted/Env.cs
+smoke-test-lang-pwsh/Env.ps1
+smoke-test-lang-pwsh-encrypted/Env.ps1
 
 # Language build artifacts (from compile-run smoke tests)
 smoke-test-lang-rust/target/
