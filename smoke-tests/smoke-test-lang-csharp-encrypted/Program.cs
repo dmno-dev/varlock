@@ -12,6 +12,11 @@ if (e.Port != 8080 || e.Secret != "shhh")
     Console.Error.WriteLine("unexpected values");
     Environment.Exit(1);
 }
+if (e.Environment != "prod" || e.Convert != "yes")
+{
+    Console.Error.WriteLine("unexpected ENVIRONMENT/CONVERT values");
+    Environment.Exit(1);
+}
 if (!Env.SensitiveKeys.Contains("SECRET"))
 {
     Console.Error.WriteLine("SECRET not marked sensitive");

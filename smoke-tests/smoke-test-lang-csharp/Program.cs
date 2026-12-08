@@ -11,6 +11,11 @@ if (e.OptionalUnset is not null)
     Console.Error.WriteLine("expected OptionalUnset to be null");
     Environment.Exit(1);
 }
+if (e.Environment != "prod" || e.Convert != "yes")
+{
+    Console.Error.WriteLine("unexpected ENVIRONMENT/CONVERT values");
+    Environment.Exit(1);
+}
 if (!Env.SensitiveKeys.Contains("SECRET"))
 {
     Console.Error.WriteLine("SECRET not marked sensitive");
