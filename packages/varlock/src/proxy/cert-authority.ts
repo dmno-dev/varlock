@@ -41,7 +41,28 @@ const cryptoApi: Crypto = (globalThis.crypto as Crypto | undefined) ?? (webcrypt
 
 const KEY_ALG = { name: 'ECDSA', namedCurve: 'P-256' } as const;
 const SIGNING_ALG = { name: 'ECDSA', hash: 'SHA-256' } as const;
-const VALIDITY_DAYS = 3;
+/**
+ * Per-host leaf lifetime. Short on purpose: a long-running proxy re-mints a
+ * host's leaf before it lapses (see `getOrCreateHostMitmServer` in
+ * runtime-proxy.ts), so a leaf only needs to cover the gap between re-mints.
+ */
+const LEAF_VALIDITY_DAYS = 3;
+/**
+ * How long a CA is valid, both a session's in-memory CA and a persisted one
+ * (`--persist-ca`). Effectively indefinite (10 years, the same convention as
+ * mkcert/Caddy local roots): any expiry is an outage for clients still running
+ * when it hits, since they were handed this CA at startup and cannot pick up a
+ * new one, and it buys no security here. Nothing checks revocation for this CA,
+ * and it is only ever trusted by clients this proxy handed it to, so a leaked
+ * key is answered by restarting (and, if persisted, deleting the file), not by
+ * waiting. A session CA's key never even leaves the process. The short-lived
+ * material that does matter is the per-host leaf certs.
+ *
+ * Not literally "no expiry" (RFC 5280's 9999-12-31): a year past 2049 has to be
+ * encoded as GeneralizedTime, a far less trodden path through TLS verifiers, and
+ * a bounded life means a forgotten cert directory does not stay valid forever.
+ */
+const CA_VALIDITY_DAYS = 3650;
 
 // P-256 signatures are two 32-byte integers (r, s).
 const P256_POINT_SIZE = 32;
@@ -63,9 +84,11 @@ export type EphemeralCa = {
 export type MintedHostCert = {
   keyPem: string;
   certPem: string;
+  /** When this leaf stops being valid, so a long-running proxy can re-mint it in time. */
+  notAfter: Date;
 };
 
-function validityWindow(days = VALIDITY_DAYS): { notBefore: Date; notAfter: Date } {
+function validityWindow(days: number): { notBefore: Date; notAfter: Date } {
   const notBefore = new Date();
   const notAfter = new Date(notBefore.getTime() + days * 24 * 60 * 60 * 1000);
   return { notBefore, notAfter };
@@ -160,10 +183,10 @@ async function keyIdentifierFor(publicKey: CryptoKey): Promise<ArrayBuffer> {
 
 /**
  * Generate a fresh in-memory CA. Private key stays in memory; only the cert is
- * exported. `validityDays` is longer for a persisted broker CA, which outlives
- * a single session (see `exportCaPrivateKeyPem` / `loadCa`).
+ * exported, unless persisted (see `exportCaPrivateKeyPem` / `loadCa`).
+ * `validityDays` defaults to `CA_VALIDITY_DAYS`; tests pass shorter lives.
  */
-export async function createEphemeralCa(validityDays = VALIDITY_DAYS): Promise<EphemeralCa> {
+export async function createEphemeralCa(validityDays = CA_VALIDITY_DAYS): Promise<EphemeralCa> {
   const keys = await generateKeyPair();
   const { notBefore, notAfter } = validityWindow(validityDays);
   const issuerName = commonNameDn('varlock-proxy-ca');
@@ -233,7 +256,12 @@ export async function loadCa(certPem: string, keyPem: string): Promise<Ephemeral
 /** Mint a leaf cert for a host, signed by the CA. Both keys stay in memory. */
 export async function createHostCert(ca: EphemeralCa, host: string): Promise<MintedHostCert> {
   const keys = await generateKeyPair();
-  const { notBefore, notAfter } = validityWindow();
+  const window = validityWindow(LEAF_VALIDITY_DAYS);
+  const { notBefore } = window;
+  // Never outlive the issuing CA: a leaf past its CA's notAfter fails
+  // verification anyway, and reporting the real limit stops the runtime from
+  // re-minting a leaf that can't get any longer.
+  const notAfter = window.notAfter.getTime() > ca.notAfter.getTime() ? new Date(ca.notAfter) : window.notAfter;
 
   // IP-literal hosts need an IP SAN (clients verify IPs against iPAddress, not
   // dNSName); hostnames use a DNS SAN.
@@ -266,5 +294,5 @@ export async function createHostCert(ca: EphemeralCa, host: string): Promise<Min
 
   const certPem = await signCertificate(tbs, ca.privateKey);
   const keyPem = await exportPrivateKeyPem(keys.privateKey);
-  return { keyPem, certPem };
+  return { keyPem, certPem, notAfter };
 }

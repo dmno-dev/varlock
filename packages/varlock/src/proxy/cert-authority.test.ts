@@ -152,6 +152,34 @@ describe('cert-authority (in-memory CA)', () => {
   });
 });
 
+describe('cert validity', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  test('leaves last 3 days and report their notAfter', async () => {
+    const ca = await createEphemeralCa();
+    const leaf = await createHostCert(ca, 'api.example.com');
+    const leafCert = new x509.X509Certificate(leaf.certPem);
+    expect(Math.abs(leafCert.notAfter.getTime() - leaf.notAfter.getTime())).toBeLessThan(1000);
+    expect(Math.abs(leaf.notAfter.getTime() - Date.now() - 3 * DAY_MS)).toBeLessThan(60_000);
+  });
+
+  test('a leaf never outlives its CA', async () => {
+    const ca = await createEphemeralCa(1);
+    const leaf = await createHostCert(ca, 'api.example.com');
+    expect(leaf.notAfter.getTime()).toBe(ca.notAfter.getTime());
+    const leafCert = new x509.X509Certificate(leaf.certPem);
+    expect(Math.abs(leafCert.notAfter.getTime() - ca.notAfter.getTime())).toBeLessThan(1000);
+  });
+
+  test('a CA lasts 10 years by default, inside UTCTime range', async () => {
+    // Clients get the CA once at startup and can't pick up a new one, so a
+    // short-lived CA would break a long-running proxy outright.
+    const ca = await createEphemeralCa();
+    expect(Math.abs(ca.notAfter.getTime() - Date.now() - 3650 * DAY_MS)).toBeLessThan(60_000);
+    expect(ca.notAfter.getUTCFullYear()).toBeLessThan(2050);
+  });
+});
+
 describe('persisted CA (proxy start --persist-ca)', () => {
   test('a reloaded CA mints leaves that still verify against the original cert', async () => {
     // What a broker restart depends on: clients keep trusting the CA they

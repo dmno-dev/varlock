@@ -1181,23 +1181,10 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-/**
- * How long a persisted CA is valid. Effectively indefinite (10 years, the same
- * convention as mkcert/Caddy local roots): any expiry is a scheduled outage for
- * agents still running when it hits, which is exactly what persisting the CA is
- * meant to prevent, and it buys no security here. Nothing checks revocation for
- * this CA, and it is only ever trusted by clients that fetched it from this
- * broker over an authenticated tunnel, so a leaked key is answered by deleting
- * the file and restarting, not by waiting. The short-lived material that does
- * matter is the per-host leaf certs.
- *
- * Not literally "no expiry" (RFC 5280's 9999-12-31): a year past 2049 has to be
- * encoded as GeneralizedTime, a far less trodden path through TLS verifiers, and
- * a bounded life means a forgotten cert directory does not stay valid forever.
- */
-const PERSISTED_CA_VALIDITY_DAYS = 3650;
 /** Rotate a persisted CA this far ahead of expiry, so it can't lapse mid-session. */
 const PERSISTED_CA_ROTATE_BEFORE_MS = 24 * 60 * 60 * 1000;
+/** Re-mint a cached per-host leaf this far ahead of its expiry (leaves last 3 days). */
+const LEAF_REMINT_BEFORE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Reuse the CA in `certDir` if it's still valid, else mint one and persist it.
@@ -1216,7 +1203,8 @@ async function loadOrCreatePersistedCa(caCertPath: string, caKeyPath: string) {
     if (existing.notAfter.getTime() - Date.now() > PERSISTED_CA_ROTATE_BEFORE_MS) return existing;
   } catch { /* no usable CA on disk — mint one below */ }
 
-  const ca = await createEphemeralCa(PERSISTED_CA_VALIDITY_DAYS);
+  // same 10-year life as a session CA (see CA_VALIDITY_DAYS in cert-authority.ts)
+  const ca = await createEphemeralCa();
   await writeFile(caKeyPath, await exportCaPrivateKeyPem(ca), { encoding: 'utf8', mode: 0o600 });
   return ca;
 }
@@ -1874,8 +1862,19 @@ export async function startLocalProxyRuntime({
     clientSocket.on('close', () => peerSocket.destroy());
   };
 
-  type HostMitmServer = { server: https.Server; port: number };
+  type HostMitmServer = { server: https.Server; port: number; notAfter: Date };
   const hostMitmServers = new Map<string, HostMitmServer>();
+  // Servers replaced by a re-minted leaf. They stop accepting new tunnels but
+  // keep serving the ones already open, and stop() still closes them.
+  const retiredMitmServers = new Map<https.Server, Promise<void>>();
+  const retireMitmServer = (server: https.Server) => {
+    retiredMitmServers.set(server, new Promise<void>((resolve) => {
+      server.close(() => {
+        retiredMitmServers.delete(server);
+        resolve();
+      });
+    }));
+  };
   // In-flight setups, keyed by host so concurrent CONNECTs to one host share a
   // server, and awaited by stop() so it is a completion barrier: a setup that
   // finishes after stop() began tears its server back down before stop() returns.
@@ -1914,16 +1913,26 @@ export async function startLocalProxyRuntime({
       throw new Error('varlock proxy is stopping');
     }
 
-    const created = { server, port: addr.port };
+    const created = { server, port: addr.port, notAfter: hostCert.notAfter };
+    const previous = hostMitmServers.get(normalized);
     hostMitmServers.set(normalized, created);
+    if (previous) retireMitmServer(previous.server);
     return created;
   };
+
+  // A cached leaf is reused until it is close to expiry, then re-minted, so a
+  // proxy that runs for days never serves an expired cert. A leaf already capped
+  // at the CA's own expiry can't be extended, so it is kept as is.
+  const mitmServerIsFresh = ({ notAfter }: HostMitmServer) => (
+    notAfter.getTime() - Date.now() > LEAF_REMINT_BEFORE_MS
+    || notAfter.getTime() >= ca.notAfter.getTime()
+  );
 
 
   const getOrCreateHostMitmServer = (host: string): Promise<HostMitmServer> => {
     const normalized = normalizeHost(host);
     const cached = hostMitmServers.get(normalized);
-    if (cached) return Promise.resolve(cached);
+    if (cached && mitmServerIsFresh(cached)) return Promise.resolve(cached);
     const pending = pendingMitmServers.get(normalized);
     if (pending) return pending;
     const setup = createHostMitmServer(normalized).finally(() => pendingMitmServers.delete(normalized));
@@ -2166,6 +2175,7 @@ export async function startLocalProxyRuntime({
       tunnelSockets.clear();
       proxyServer.closeAllConnections?.();
       for (const { server } of hostMitmServers.values()) server.closeAllConnections?.();
+      for (const server of retiredMitmServers.keys()) server.closeAllConnections?.();
       await Promise.all([
         new Promise<void>((resolve) => {
           proxyServer.close(() => resolve());
@@ -2177,6 +2187,8 @@ export async function startLocalProxyRuntime({
             })),
           ).then(() => resolve());
         }),
+        // retired servers are already closing; wait for them to finish
+        ...retiredMitmServers.values(),
       ]);
       // A temp dir we created is removed wholesale; for a caller-provided dir,
       // remove only the cert files we wrote so we don't delete a dir the user owns.

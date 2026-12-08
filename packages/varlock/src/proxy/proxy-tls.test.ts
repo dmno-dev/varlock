@@ -1136,3 +1136,46 @@ describe('plugin-provided transform schemes over MITM (scheme registry seam)', (
     await upstream.close();
   });
 });
+
+describe('long-running proxy leaf renewal', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  test('a cached leaf is re-minted before it expires', async () => {
+    const upstream = await startUpstream((_req, res) => {
+      res.statusCode = 200;
+      res.end('ok');
+    });
+    // Mint the first leaf "2.5 days ago": still valid now (TLS checks the real
+    // clock), but inside the re-mint window once the clock is back to normal.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() - 2.5 * DAY_MS });
+    let runtime: Awaited<ReturnType<typeof startLocalProxyRuntime>> | undefined;
+    try {
+      runtime = await startLocalProxyRuntime({
+        managedItems: [{ key: 'API_KEY', placeholder: 'sk-stub-PLACEHOLDER', realValue: 'sk-stub-REALKEY' }],
+        rules: [{ domain: [UPSTREAM_HOST], itemKeys: ['API_KEY'] }],
+        egressMode: 'permissive',
+      });
+      const proxyCaPem = readFileSync(runtime.env.NODE_EXTRA_CA_CERTS!, 'utf8');
+      const leafSerial = async () => {
+        const socket = await openMitmTunnel(runtime!.env.HTTP_PROXY!, proxyCaPem, upstream.port);
+        const { serialNumber } = socket.getPeerCertificate();
+        socket.destroy();
+        return serialNumber;
+      };
+
+      const first = await leafSerial();
+      // still fresh in the proxy's view: the cached leaf is reused
+      expect(await leafSerial()).toBe(first);
+
+      vi.useRealTimers();
+      const renewed = await leafSerial();
+      expect(renewed).not.toBe(first);
+      // and the renewed leaf is cached in turn
+      expect(await leafSerial()).toBe(renewed);
+    } finally {
+      vi.useRealTimers();
+      await runtime?.stop();
+      await upstream.close();
+    }
+  });
+});
