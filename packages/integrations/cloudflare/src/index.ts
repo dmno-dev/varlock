@@ -4,7 +4,7 @@ import {
   existsSync, readFileSync, readdirSync, unlinkSync,
 } from 'node:fs';
 import {
-  varlockVitePlugin, varlockLoadedEnv, varlockLastError, buildErrorPageHtml,
+  varlockVitePlugin, varlockLoadedEnv, varlockLastError, buildErrorPageHtml, ensureVarlockEnvFresh,
 } from '@varlock/vite-integration';
 import { cloudflare, type PluginConfig, type WorkerConfig } from '@cloudflare/vite-plugin';
 import { CLOUDFLARE_SSR_ENTRY_CODE, disableWranglerDotEnvAutoload, logVarlockEnvInjectionNotice } from './shared-ssr-entry-code';
@@ -368,6 +368,11 @@ export function varlockCloudflareVitePlugin(
     enforce: 'pre',
     config(config, env) {
       isDevMode = env.command === 'serve';
+
+      // On a dev restart (e.g. an .env edit), the Cloudflare plugin resolves its worker
+      // config, and calls our customizer, before the varlock plugin's own `config` hook
+      // reloads the env. Reload it here first, or native `env.X` keeps the old values.
+      if (isDevMode && !env.isPreview) ensureVarlockEnvFresh();
 
       // v2 preview binds what the Build Output declares, reading secret values from local
       // env files and process.env (copied when the Cloudflare plugin resolves its config,
