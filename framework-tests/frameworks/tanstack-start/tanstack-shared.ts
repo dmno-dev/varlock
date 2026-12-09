@@ -26,10 +26,12 @@ export function defineTanstackTests(
     nitroVersion?: string;
     /** Override the @tanstack/react-start range (e.g. to stay on a line that still supports this vite major) */
     tanstackStartVersion?: string;
+    /** Also runs a Cloudflare target describe block with the `cf` CLI and @cloudflare/vite-plugin v2 */
+    cfCli?: boolean;
   },
 ) {
   const {
-    viteVersion, reactPluginVersion = '^5', portBase, nitroVersion, tanstackStartVersion,
+    viteVersion, reactPluginVersion = '^5', portBase, nitroVersion, tanstackStartVersion, cfCli,
   } = opts;
   const tanstackDeps = {
     ...TANSTACK_DEPS,
@@ -294,6 +296,99 @@ export function defineTanstackTests(
       ],
     });
   });
+
+  // ---- Cloudflare target with the cf CLI (@cloudflare/vite-plugin v2) ----
+  if (cfCli) {
+    describe(`TanStack Start (${label}) - cloudflare target (cf CLI)`, () => {
+      const cfCliEnv = new FrameworkTestEnv({
+        testDir,
+        framework: `tanstack-start-cf-cli-${label}`,
+        packageManager: 'pnpm',
+        dependencies: {
+          varlock: 'will-be-replaced',
+          '@varlock/cloudflare-integration': 'will-be-replaced',
+          vite: viteVersion,
+          '@vitejs/plugin-react': reactPluginVersion,
+          cf: '^1',
+          '@cloudflare/vite-plugin': '^2',
+          ...tanstackDeps,
+        },
+        overrides: {
+          punycode: 'npm:punycode@^2.3.1',
+        },
+        templateFiles: {
+          '.env.schema': 'schemas/.env.schema',
+          '.env.dev': 'schemas/.env.dev',
+          'tsconfig.json': '_base/tsconfig.json',
+          'vite.config.ts': 'configs/vite.config.cf-cli.ts',
+          'cloudflare.config.ts': 'configs/cloudflare.config.ts',
+          'src/routes/__root.tsx': 'routes/__root.tsx',
+          'src/routes/index.tsx': 'routes/index.tsx',
+          'src/router.tsx': 'routes/router.tsx',
+        },
+      });
+      beforeAll(() => cfCliEnv.setup(), 180_000);
+      afterAll(() => cfCliEnv.teardown());
+
+      const requests = [
+        {
+          path: '/',
+          bodyAssertions: {
+            shouldContain: [
+              'public_var::public-test-value',
+              'api_url::https://api.example.com',
+              'has_sensitive::yes',
+            ],
+            shouldNotContain: ['super-secret-value'],
+          },
+        },
+      ];
+
+      cfCliEnv.describeDevScenario('cf dev', {
+        command: `cf dev --port ${port()}`,
+        readyPattern: /Local:.*http/,
+        readyTimeout: 60_000,
+        requests,
+      });
+
+      cfCliEnv.describeDevScenario('cf build + vite preview (top-level ENV access)', {
+        command: `cf build && pnpm exec vite preview --port ${port()}`,
+        readyPattern: /Local:.*http/,
+        readyTimeout: 120_000,
+        timeout: 180_000,
+        templateFiles: {
+          'src/routes/index.tsx': 'routes/index-toplevel.tsx',
+          'src/router.tsx': 'routes/router-toplevel.tsx',
+        },
+        requests,
+      });
+
+      cfCliEnv.describeScenario('varlock-cf deploy --dry-run', {
+        command: 'varlock-cf deploy --dry-run',
+        timeout: 180_000,
+        outputAssertions: [
+          {
+            description: 'plain vars come from the build, secrets from varlock-cf',
+            shouldContain: [
+              'Deploying with varlock:',
+              'env.PUBLIC_VAR ("public-test-value")',
+              'env.PLAIN_CF ("from-config")',
+              'env.SECRET_KEY ("(hidden)")',
+              'env.__VARLOCK_ENV ("(hidden)")',
+            ],
+            shouldNotContain: ['super-secret-value', 'uploaded as secrets because'],
+          },
+        ],
+        fileAssertions: [
+          {
+            description: 'no sensitive value in the Build Output',
+            fileGlob: '.cloudflare/output/**/*.*',
+            shouldNotContain: ['super-secret-value'],
+          },
+        ],
+      });
+    });
+  }
 
   // ---- Nitro target (regression coverage for the SSR worker-thread env-key bug) ----
   if (nitroVersion) {

@@ -257,8 +257,60 @@ Cloudflare's [`cf` CLI](https://github.com/cloudflare/cf) configures Workers wit
 `cf deploy` has no `--var` flag, so plain vars can only come from the build. If a non-sensitive value isn't in the build output (for example you use `cloudflare()` directly, or the value changed after the build), `varlock-cf deploy` uploads it as a secret instead and lists it in its output.
 
 :::caution[Secrets are never removed on deploy]
-`cf` keeps a Worker's existing secrets on every deploy, so removing a sensitive item from your schema does not delete the secret on Cloudflare. Delete it with `cf workers secrets delete` if you need to. Vars are always replaced with the ones in the build.
+`cf` keeps a Worker's existing secrets on every deploy, so removing a sensitive item from your schema does not delete the secret on Cloudflare. Pass [`--prune-secrets`](#varlock-cf-deploy--workers-versions-create--previews-deploy) to `varlock-cf deploy` to delete secrets that are no longer in your schema or declared in `cloudflare.config.ts`. Vars are always replaced with the ones in the build.
 :::
+
+### Declaring env in `cloudflare.config.ts`
+
+`varlockEnv()` returns varlock's resolved env as bindings you spread into `cloudflare.config.ts`. Use it instead of `varlockCloudflareVitePlugin()` when something else calls `cloudflare()` for you, or when there is no Vite config at all:
+
+- **SvelteKit with `@sveltejs/adapter-cloudflare` 10 or newer.** The adapter calls `cloudflare()` itself. See the [SvelteKit guide](/integrations/sveltekit/).
+- **Workers without Vite**, where `cf dev` falls back to the wrangler dev server.
+- **A typed native `env`.** The return type is keyed by your schema once [type generation](#type-safety-and-intellisense) is on, so the `env` type `cf` generates from `cloudflare.config.ts` includes your items.
+
+```ts title="cloudflare.config.ts" ins={2,9}
+import { bindings, defineConfig } from 'cf/config';
+import { varlockEnv } from '@varlock/cloudflare-integration/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-worker',
+    compatibilityFlags: ['nodejs_compat'],
+    env: {
+      ...varlockEnv(),
+      KV: bindings.kv(),
+    },
+  },
+});
+```
+
+Non-sensitive items become plain vars in the build. Sensitive items and `__VARLOCK_ENV` are declared as secrets (names only): `varlock-cf deploy` uploads their values, and in `cf dev` / `vite preview` Cloudflare's tooling reads them from `process.env`, which `varlockEnv()` sets when the config is evaluated.
+
+Without Vite, nothing injects varlock's runtime into your Worker, so import it first in your entry module to get `ENV`, log redaction, and leak prevention:
+
+```ts title="src/index.ts"
+import '@varlock/cloudflare-integration/init';
+import { ENV } from 'varlock/env';
+```
+
+### Testing with `@cloudflare/vitest-plugin`
+
+`cloudflareTest({ config: true })` reads `cloudflare.config.ts` and binds only what it declares, so varlock's values are missing in tests unless you use `varlockEnv()`. Wrap it with `varlockCloudflareTest()` instead, which takes the same options, passes the resolved env as miniflare bindings, and initializes varlock in the test runtime:
+
+```ts title="vitest.config.ts"
+import { defineConfig } from 'vitest/config';
+import { varlockCloudflareTest } from '@varlock/cloudflare-integration/vitest';
+
+export default defineConfig({
+  plugins: [varlockCloudflareTest({ config: true })],
+});
+```
+
+Bindings you set in `miniflare.bindings` take precedence, so a test can still override a value.
+
+### `--mode` and varlock environments
+
+`cf --mode <name>` (and Vite's `--mode`) selects how `cloudflare.config.ts` is evaluated. It does not change which `.env.*` files varlock loads: that is controlled by [`@currentEnv`](#managing-multiple-environments). When you deploy different environments with `--mode`, set your env-selection var as well, for example `APP_ENV=staging varlock-cf deploy --mode staging`.
 
 ----
 
@@ -310,6 +362,8 @@ Generates Cloudflare Worker types (the `Env` interface) including all varlock-ma
 
 Resolves your environment variables, then passes sensitive values, the `__VARLOCK_ENV` blob, and any non-sensitive values missing from the Build Output to `cf` via `--secrets-file`. The file is a named pipe whose content is computed when `cf` reads it, after its build step, so it reflects the build being deployed. Don't pass `--secrets-file` yourself. Works with `--prebuilt`, `--dry-run`, `--worker`, and `--mode`.
 
+`varlock-cf deploy --prune-secrets` also deletes the Worker's secrets that varlock didn't upload and `cloudflare.config.ts` doesn't declare, after a successful deploy. The deletions land in one new version. With `--dry-run` it lists what it would delete. It only works with `deploy`, since deleting secrets changes the live Worker.
+
 On Windows, a temporary file is used instead, deleted after the command exits, and non-sensitive values are always uploaded as secrets.
 </div>
 </div>
@@ -342,7 +396,7 @@ If `ENV` stays untyped after the file is generated, TypeScript probably isn't lo
 Some framework templates split their TypeScript setup into multiple referenced configs (for example `tsconfig.app.json` and `tsconfig.worker.json`). In that layout, editing the root config has no effect; add `env.d.ts` to whichever config owns the source files where you use `ENV` (or both).
 :::
 
-This types the `ENV` object. For the native `env` parameter in your fetch handler, use [`varlock-wrangler types`](#varlock-wrangler-types) to generate an `Env` interface that includes your varlock-managed vars alongside your other Cloudflare bindings.
+This types the `ENV` object. For the native `env` parameter in your fetch handler, use [`varlock-wrangler types`](#varlock-wrangler-types) to generate an `Env` interface that includes your varlock-managed vars alongside your other Cloudflare bindings. With the `cf` CLI, spread [`varlockEnv()`](#declaring-env-in-cloudflareconfigts) into `cloudflare.config.ts` so the types `cf` generates include them.
 
 ### `process.env` is typed by wrangler, not varlock
 
@@ -417,7 +471,9 @@ If you deploy via [Cloudflare Workers Builds](https://developers.cloudflare.com/
     npx varlock-wrangler deploy
     ```
 
-    Without this override, Cloudflare runs stock `wrangler deploy`, which skips varlock's env resolution and leaves your worker without its resolved vars/secrets at runtime.
+    With the `cf` CLI, use `npx varlock-cf deploy` instead.
+
+    Without this override, Cloudflare runs stock `wrangler deploy` (or `cf deploy`), which skips varlock's env resolution and leaves your worker without its resolved vars/secrets at runtime.
 
 1. **Set any _secret-zero_ vars under Build variables**
 
@@ -502,7 +558,7 @@ Your worker is missing the Node.js compatibility layer. Add `nodejs_compat` to `
 
 The built Worker only gets its env from the `__VARLOCK_ENV` binding. `vite dev` and `vite preview` inject it for you; for the build output, `varlock-wrangler dev` and `varlock-wrangler deploy` supply it. Plain `wrangler dev` on the build output, a plain `wrangler deploy`, or a third-party deploy tool that drives wrangler itself (for example `vinext-cloudflare deploy`) leaves it out, and the Worker throws at boot. Swap in the `varlock-wrangler` equivalent with the same `--config` argument. `varlock run -- wrangler dev` does not help: workerd never sees the host process env.
 
-The `cf` CLI (`cloudflare.config.ts`) is not supported yet; this entry will list its varlock equivalent when it is.
+With the `cf` CLI, deploy with `varlock-cf deploy` instead of `cf deploy` or a framework's own deploy command (such as `vinext-cloudflare deploy`). If `vite preview` fails this way, your framework calls `cloudflare()` itself (for example SvelteKit's adapter 10): declare the env with [`varlockEnv()`](#declaring-env-in-cloudflareconfigts) in `cloudflare.config.ts`.
 
 ### `.dev.vars` conflicts with the Vite plugin
 
@@ -514,7 +570,7 @@ The generated types file is not being loaded by TypeScript. Make sure the [`@gen
 
 ### Vars or secrets missing after deploy
 
-- Confirm you deploy with `varlock-wrangler deploy`, not stock `wrangler deploy`, especially on [Workers Builds](#cloudflare-workers-builds-cicd)
+- Confirm you deploy with `varlock-wrangler deploy` (or `varlock-cf deploy`), not stock `wrangler deploy` / `cf deploy`, especially on [Workers Builds](#cloudflare-workers-builds-cicd)
 - Check that secret-zero CI vars are set for any plugin-backed items varlock must resolve at deploy time
 - Remember that `varlock-wrangler deploy` **replaces all** Cloudflare vars and secrets with schema-defined ones. Manually added dashboard secrets not in your schema are removed
 

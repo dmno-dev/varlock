@@ -35,6 +35,11 @@
       "types": "./dist/vitest.d.mts",
       "import": "./dist/vitest.mjs",
       "default": "./dist/vitest.mjs"
+    },
+    "./config": {
+      "types": "./dist/config.d.mts",
+      "import": "./dist/config.mjs",
+      "default": "./dist/config.mjs"
     }
   },
   "bin": {

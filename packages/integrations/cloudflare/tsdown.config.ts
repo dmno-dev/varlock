@@ -9,6 +9,7 @@ export default defineConfig({
     'src/varlock-wrangler.ts',
     'src/varlock-cf.ts',
     'src/vitest.ts',
+    'src/config.ts',
     'src/vitest-setup.ts',
     'src/shared-ssr-entry-code.ts',
   ],

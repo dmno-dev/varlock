@@ -51,6 +51,19 @@ describe('CLOUDFLARE_SSR_ENTRY_CODE', () => {
     expect(result.encrypted).toBeUndefined();
   });
 
+  it('stays quiet when cloudflare:workers is a stub that throws outside a request (adapter-cloudflare route analysis)', async () => {
+    const code = CLOUDFLARE_SSR_ENTRY_CODE.replace("import('cloudflare:workers')", '__loadWorkers()');
+    const throwingEnv = new Proxy({}, {
+      get() {
+        throw new Error('Cannot access cloudflare:workers in a prerenderable route');
+      },
+    });
+    // eslint-disable-next-line no-new-func
+    const fn = new Function('__loadWorkers', `return (async () => { ${code} })();`);
+    await expect(fn(async () => ({ env: throwingEnv }))).resolves.toBeUndefined();
+    expect((globalThis as any).__varlockLoadedEnv).toBeUndefined();
+  });
+
   it('does not throw when the env was already baked in (prerender / resolved-env)', async () => {
     (globalThis as any).__varlockLoadedEnv = { preset: true };
     const code = CLOUDFLARE_SSR_ENTRY_CODE.replace("import('cloudflare:workers')", '__loadWorkers()');

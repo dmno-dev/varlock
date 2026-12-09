@@ -11,7 +11,8 @@
 // try/catch. This makes the injection safe for SSR entry modules that may also
 // be evaluated by Node during a framework's postbuild (e.g. SvelteKit
 // prerender/fallback): Rollup preserves the dynamic import, Node rejects the
-// `cloudflare:` scheme, and the block is skipped. We try the import rather than
+// `cloudflare:` scheme (or a framework maps it to a stub that throws outside a
+// request), and the block is skipped. We try the import rather than
 // checking `navigator.userAgent`, because Workers can disable `navigator`
 // (`no_global_navigator`), which would silently skip loading the bindings.
 // Overhead vs a static import is TLA on cold start, which is negligible.
@@ -20,7 +21,12 @@ export const CLOUDFLARE_SSR_ENTRY_CODE = `
   let __cfEnv;
   try {
     ({ env: __cfEnv } = await import('cloudflare:workers'));
-  } catch {}
+    // adapter-cloudflare resolves the import to a Node stub while it analyses routes after
+    // the build, and that stub throws on any access outside a request: not a real Worker
+    void __cfEnv?.__VARLOCK_ENV;
+  } catch {
+    __cfEnv = undefined;
+  }
   let __varlockEnvJson;
   // varlock-cf points at chunks from __VARLOCK_ENV itself ("varlock:chunked:<n>"),
   // varlock-wrangler uses a separate __VARLOCK_ENV_CHUNKS count
