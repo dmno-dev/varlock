@@ -2,19 +2,29 @@
 
 name: Label community PR
 
+# Labels need a write token, which plain `pull_request` runs do not get on fork
+# PRs, and GitHub restricts `pull_request_target` on public repositories. So
+# this runs on `workflow_run` instead, piggybacking on "Bumpy check", which runs
+# on every PR open/push/reopen. That is a trusted context: it uses the workflow
+# and labeler config from the default branch and never checks out or executes
+# PR code.
+#
+# SECURITY: the target PR is resolved from the trusted `workflow_run` event
+# (head repo owner, branch, and sha), and everything else (author, changed
+# files) is read from the GitHub API for that PR.
 on:
-  pull_request_target:
-    types:
-      - opened
-      - synchronize
-      - reopened
+  workflow_run:
+    workflows: ["Bumpy check"]
+    types: [completed]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
   pr-labeler:
+    # Only act on check runs that came from a PR; skip anything else.
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -22,11 +32,28 @@ jobs:
       pull-requests: write
     steps:
       - name: Label PR based on maintainer status
+        id: maintainer-label
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const MAINTAINERS = 'theoephraim philmillman'.split(' ');
-            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+
+            // Resolve the target PR from the trusted event. Looked up by head
+            // owner + branch (not by commit) because the commit-to-PR lookup
+            // returns nothing for fork PRs.
+            const run = context.payload.workflow_run;
+            const head = `${run.head_repository.owner.login}:${run.head_branch}`;
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', head, per_page: 100,
+            });
+            const pr = prs.find((p) => p.head.sha === run.head_sha);
+            if (!pr) {
+              core.info(`No open PR for ${head} at ${run.head_sha}; nothing to label.`);
+              return;
+            }
+            core.setOutput('pr-number', pr.number);
+
             const isRelease = pr.head.ref === 'bumpy/version-packages';
             const isBot = ['renovate[bot]', 'dependabot[bot]', 'pullfrog[bot]'].includes(pr.user.login);
             const isCopilot = pr.user.login === 'Copilot';
@@ -36,12 +63,14 @@ jobs:
             else if (isBot) label = 'bot';
             else if (isMaintainer || isCopilot) label = 'maintainer';
             await github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
+              owner,
+              repo,
+              issue_number: pr.number,
               labels: [label]
             });
       - name: Label PR based on changed files
+        if: steps.maintainer-label.outputs.pr-number
         uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
           configuration-path: .github/config/labeler.yaml
+          pr-number: ${{ steps.maintainer-label.outputs.pr-number }}
