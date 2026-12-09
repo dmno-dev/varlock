@@ -8,6 +8,8 @@ export default defineConfig({
     'src/init.ts',
     'src/varlock-wrangler.ts',
     'src/varlock-cf.ts',
+    'src/vitest.ts',
+    'src/vitest-setup.ts',
     'src/shared-ssr-entry-code.ts',
   ],
 
@@ -19,7 +21,7 @@ export default defineConfig({
 
   // cloudflare:workers is a runtime-only module (workerd/miniflare)
   // @cloudflare/vite-plugin is a peer dep, don't bundle it
-  external: ['cloudflare:workers', '@cloudflare/vite-plugin', 'vite'],
+  external: ['cloudflare:workers', '@cloudflare/vite-plugin', '@cloudflare/vitest-plugin', 'vite'],
   // bundle the vite integration so consumers don't need it as a separate dep
   noExternal: ['@varlock/vite-integration'],
 

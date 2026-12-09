@@ -7,7 +7,8 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  buildSecretsFileContent, commandArgs, isUploadCommand, readBuildOutputWorkerEnv,
+  buildSecretsFileContent, commandArgs, extractFlag, isUploadCommand, parseSecretsList,
+  readBuildOutputWorkerEnv, secretsToPrune,
 } from '../src/cf-command';
 import { CF_SECRET_MAX_BYTES } from '../src/cli-env';
 
@@ -105,5 +106,34 @@ describe('readBuildOutputWorkerEnv', () => {
     expect(readBuildOutputWorkerEnv(dir)).toEqual({ A: { type: 'text', value: '1' } });
     expect(readBuildOutputWorkerEnv(dir, 'aux')).toEqual({ B: { type: 'text', value: '2' } });
     expect(readBuildOutputWorkerEnv(dir, 'missing')).toBeUndefined();
+  });
+});
+
+describe('secretsToPrune', () => {
+  test('deletes secrets that were not uploaded and are not declared in the config', () => {
+    const toDelete = secretsToPrune(
+      ['SECRET', '__VARLOCK_ENV', '__VARLOCK_ENV_0', 'REMOVED_FROM_SCHEMA', 'MANAGED_ELSEWHERE'],
+      ['SECRET', '__VARLOCK_ENV'],
+      { MANAGED_ELSEWHERE: { type: 'secret' }, PUBLIC: { type: 'text', value: 'p' } },
+    );
+    expect(toDelete).toEqual(['__VARLOCK_ENV_0', 'REMOVED_FROM_SCHEMA']);
+  });
+});
+
+describe('parseSecretsList', () => {
+  test('reads names from the JSON output, ignoring other lines', () => {
+    expect(parseSecretsList('some log\n[{"name":"A","type":"secret_text"},{"name":"B"}]\n')).toEqual(['A', 'B']);
+  });
+  test('returns undefined for unparseable output', () => {
+    expect(parseSecretsList('Error: not found')).toBeUndefined();
+  });
+});
+
+describe('extractFlag', () => {
+  test('removes our flag before args reach cf', () => {
+    expect(extractFlag(['deploy', '--prune-secrets', '--dry-run'], '--prune-secrets'))
+      .toEqual({ present: true, args: ['deploy', '--dry-run'] });
+    expect(extractFlag(['deploy', '--', '--prune-secrets'], '--prune-secrets'))
+      .toEqual({ present: false, args: ['deploy', '--', '--prune-secrets'] });
   });
 });

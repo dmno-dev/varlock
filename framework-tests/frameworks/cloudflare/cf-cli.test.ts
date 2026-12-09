@@ -225,6 +225,58 @@ describe('Cloudflare Workers (cf CLI + vite plugin v2)', () => {
     ],
   });
 
+  const auxTemplateFiles = {
+    ...baseTemplateFiles,
+    'cloudflare.config.ts': '_base-cf/cloudflare.config.service-binding.ts',
+    'vite.config.ts': 'vite-configs/vite.config.auxiliary-v2.ts',
+    'src/index.ts': 'workers/service-binding-worker.ts',
+    'src/aux.ts': 'workers/aux-worker.ts',
+  };
+  const auxAssertions = [
+    'entry_public_var::public-test-value',
+    'entry_has_sensitive::yes',
+    // the auxiliary worker gets its own __VARLOCK_ENV binding + vars
+    'aux_public_var::public-test-value',
+    'aux_api_url::https://api.example.com',
+    'aux_has_sensitive::yes',
+    'aux_native_public_var::public-test-value',
+    'aux_native_has_secret::yes',
+  ];
+
+  cfEnv.describeDevScenario('auxiliary workers in dev', {
+    command: `cf dev --port ${BASE_PORT + 4}`,
+    readyPattern: /Local:.*http/,
+    readyTimeout: 60_000,
+    templateFiles: auxTemplateFiles,
+    requests: [{ path: '/', bodyAssertions: { shouldContain: auxAssertions, shouldNotContain: ['super-secret-value'] } }],
+  });
+
+  cfEnv.describeDevScenario('auxiliary workers (build + preview)', {
+    command: `cf build && pnpm exec vite preview --port ${BASE_PORT + 5}`,
+    readyPattern: /Local:.*http/,
+    readyTimeout: 90_000,
+    timeout: 150_000,
+    templateFiles: auxTemplateFiles,
+    requests: [{ path: '/', bodyAssertions: { shouldContain: auxAssertions, shouldNotContain: ['super-secret-value'] } }],
+  });
+
+  cfEnv.describeScenario('varlock-cf deploy --dry-run --worker for an auxiliary worker', {
+    command: 'varlock-cf deploy --dry-run --worker aux-worker',
+    timeout: 150_000,
+    templateFiles: auxTemplateFiles,
+    outputAssertions: [
+      {
+        description: 'reads that worker\'s build output for the vars',
+        shouldContain: [
+          'Deploying with varlock: 3 vars, 1 secret',
+          'env.PUBLIC_VAR ("public-test-value")',
+          'env.SECRET_KEY ("(hidden)")',
+        ],
+        shouldNotContain: ['super-secret-value', 'uploaded as secrets'],
+      },
+    ],
+  });
+
   // v2 reads `.dev.vars` instead of every other local env source, so varlock's values would be ignored
   cfEnv.describeScenario('.dev.vars is rejected', {
     command: 'cf build',

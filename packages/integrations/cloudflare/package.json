@@ -30,6 +30,11 @@
       "types": "./dist/shared-ssr-entry-code.d.mts",
       "import": "./dist/shared-ssr-entry-code.mjs",
       "default": "./dist/shared-ssr-entry-code.mjs"
+    },
+    "./vitest": {
+      "types": "./dist/vitest.d.mts",
+      "import": "./dist/vitest.mjs",
+      "default": "./dist/vitest.mjs"
     }
   },
   "bin": {
@@ -68,7 +73,8 @@
     "vite": ">=5",
     "wrangler": ">=3",
     "cf": ">=1",
-    "@cloudflare/vite-plugin": ">=1"
+    "@cloudflare/vite-plugin": ">=1",
+    "@cloudflare/vitest-plugin": ">=1"
   },
   "peerDependenciesMeta": {
     "vite": {
@@ -82,9 +88,13 @@
     },
     "@cloudflare/vite-plugin": {
       "optional": true
+    },
+    "@cloudflare/vitest-plugin": {
+      "optional": true
     }
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.8.3",
     "@types/node": "catalog:",
     "@varlock/vite-integration": "workspace:^",
     "dotenv": "^16.6.1",

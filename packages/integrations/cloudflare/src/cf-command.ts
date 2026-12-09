@@ -134,8 +134,53 @@ export function buildSecretsFileContent(
 
   return {
     content: JSON.stringify(secrets),
+    uploadedKeys: Object.keys(secrets),
     sensitiveCount,
     varsInBuild,
     nonSensitiveAsSecrets,
   };
+}
+
+// --- secret pruning ---
+
+/**
+ * Secrets on the Worker to delete after a deploy: those this deploy didn't upload, and that
+ * the Build Output doesn't declare (`bindings.secret()` in `cloudflare.config.ts` means the
+ * user manages that one elsewhere). That leaves values removed from the schema, stale
+ * `__VARLOCK_ENV_<n>` chunks, and anything set by hand and never declared.
+ */
+export function secretsToPrune(
+  existingSecretNames: Array<string>,
+  uploadedKeys: Array<string>,
+  buildEnv: Record<string, BuildOutputBinding> | undefined,
+) {
+  const keep = new Set(uploadedKeys);
+  for (const [name, binding] of Object.entries(buildEnv ?? {})) {
+    if (binding.type === 'secret') keep.add(name);
+  }
+  return existingSecretNames.filter((name) => !keep.has(name));
+}
+
+/** Parses `cf workers secrets list` output: a JSON array, possibly after other log lines. */
+export function parseSecretsList(output: string): Array<string> | undefined {
+  const start = output.indexOf('[');
+  const end = output.lastIndexOf(']');
+  if (start === -1 || end < start) return undefined;
+  try {
+    const parsed = JSON.parse(output.slice(start, end + 1)) as Array<{ name?: unknown }>;
+    if (!Array.isArray(parsed)) return undefined;
+    return parsed.map((s) => s.name).filter((name): name is string => typeof name === 'string');
+  } catch {
+    return undefined;
+  }
+}
+
+/** Removes a boolean flag we handle ourselves, so cf never sees it. */
+export function extractFlag(args: Array<string>, flag: string) {
+  const doubleDashIndex = args.indexOf('--');
+  const parsed = doubleDashIndex === -1 ? args : args.slice(0, doubleDashIndex);
+  const present = parsed.includes(flag);
+  if (!present) return { present, args };
+  const index = args.indexOf(flag);
+  return { present, args: [...args.slice(0, index), ...args.slice(index + 1)] };
 }

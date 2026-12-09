@@ -1,7 +1,7 @@
 /* eslint-disable no-console */
 
 import { spawn } from 'node:child_process';
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -9,7 +9,8 @@ import { randomBytes } from 'node:crypto';
 import { VarlockExecError } from 'varlock/exec-sync-varlock';
 import { buildDeployEnvBlob, loadSerializedGraph, writeExecErrorOutput } from './cli-env';
 import {
-  buildSecretsFileContent, flagValue, hasHelpFlag, isUploadCommand, readBuildOutputWorkerEnv,
+  buildSecretsFileContent, commandArgs, extractFlag, flagValue, hasHelpFlag, isUploadCommand,
+  parseSecretsList, readBuildOutputWorkerEnv, secretsToPrune,
 } from './cf-command';
 import { serveLazyFifo } from './serve-lazy-fifo';
 
@@ -31,6 +32,19 @@ function debug(...args: Array<any>) {
   if (debugEnabled) console.log(`[${LOG_PREFIX}]`, ...args);
 }
 
+/** Runs cf and captures stdout (stderr passes through), or undefined if it failed. */
+function captureCf(args: Array<string>): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const child = spawn('cf', args, { stdio: ['ignore', 'pipe', 'inherit'], shell: isWindows });
+    let out = '';
+    child.stdout?.on('data', (d: Buffer) => {
+      out += d.toString();
+    });
+    child.on('error', () => resolve(undefined));
+    child.on('exit', (code) => resolve(code === 0 ? out : undefined));
+  });
+}
+
 function spawnCf(args: Array<string>, onSpawn?: (child: ReturnType<typeof spawn>) => void): Promise<number> {
   return new Promise((resolve) => {
     const child = spawn('cf', args, { stdio: 'inherit', shell: isWindows });
@@ -49,7 +63,73 @@ function spawnCf(args: Array<string>, onSpawn?: (child: ReturnType<typeof spawn>
 
 // --- command handlers ---
 
-async function handleUpload(args: Array<string>) {
+function readBuildOutputWorkerName(projectDir: string) {
+  try {
+    const config = JSON.parse(readFileSync(join(projectDir, '.cloudflare/output/v1/workers/default/worker.config.json'), 'utf8')) as { name?: string };
+    return config.name;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `--prune-secrets`: after a deploy, delete the Worker's secrets that varlock didn't upload and
+ * the config doesn't declare. `cf` keeps every existing secret on deploy, so without this a
+ * value removed from the schema stays readable through the native `env`.
+ */
+async function pruneSecrets(opts: {
+  workerName: string | undefined,
+  uploadedKeys: Array<string>,
+  dryRun: boolean,
+  profileArgs: Array<string>,
+}) {
+  const buildEnv = readBuildOutputWorkerEnv(process.cwd(), opts.workerName);
+  const name = opts.workerName ?? readBuildOutputWorkerName(process.cwd());
+  if (!name) {
+    console.error(`[${LOG_PREFIX}] --prune-secrets: could not tell which Worker was deployed; pass --worker`);
+    process.exitCode = 1;
+    return;
+  }
+  const listOutput = await captureCf(['workers', 'secrets', 'list', '--worker', name, ...opts.profileArgs]);
+  const existing = listOutput === undefined ? undefined : parseSecretsList(listOutput);
+  if (!existing) {
+    if (opts.dryRun) {
+      console.log(`[${LOG_PREFIX}] --prune-secrets: could not list secrets for ${name} (it may not exist yet)`);
+      return;
+    }
+    console.error(`[${LOG_PREFIX}] --prune-secrets: failed to list secrets for ${name}`);
+    process.exitCode = 1;
+    return;
+  }
+  const toDelete = secretsToPrune(existing, opts.uploadedKeys, buildEnv);
+  if (!toDelete.length) {
+    console.log(`[${LOG_PREFIX}] --prune-secrets: no stale secrets on ${name}`);
+    return;
+  }
+  if (opts.dryRun) {
+    console.log(`[${LOG_PREFIX}] --prune-secrets: would delete ${toDelete.length} secret(s) from ${name}: ${toDelete.join(', ')}`);
+    return;
+  }
+  console.log(`[${LOG_PREFIX}] --prune-secrets: deleting ${toDelete.length} secret(s) from ${name}: ${toDelete.join(', ')}`);
+  // one merge-patch call, so the deletions land in a single new version
+  const patch = JSON.stringify(Object.fromEntries(toDelete.map((key) => [key, null])));
+  const exitCode = await spawnCf(['workers', 'secrets', 'bulk-edit', '--worker', name, '--secrets', patch, ...opts.profileArgs]);
+  if (exitCode !== 0) {
+    console.error(`[${LOG_PREFIX}] --prune-secrets: deleting secrets failed`);
+    process.exitCode = exitCode;
+  }
+}
+
+async function handleUpload(rawArgs: Array<string>) {
+  const prune = extractFlag(rawArgs, '--prune-secrets');
+  const args = prune.args;
+  if (prune.present && commandArgs(args)[0] !== 'deploy') {
+    console.error('Error: --prune-secrets only works with `varlock-cf deploy`.');
+    console.error('Deleting secrets changes the deployed Worker, which a version or Preview upload must not do.');
+    process.exitCode = 1;
+    return;
+  }
+
   if (flagValue(args, '--secrets-file') !== undefined || args.includes('--secrets-file')) {
     console.error(`Error: --secrets-file is managed automatically by ${LOG_PREFIX}.`);
     console.error('Remove --secrets-file from your command and let varlock handle it.');
@@ -72,6 +152,7 @@ async function handleUpload(args: Array<string>) {
   // Computed when cf reads the file, which is after its build step, so the Build Output
   // reflects this deploy rather than an earlier build.
   let summaryLogged = false;
+  let uploadedKeys: Array<string> | undefined;
   let cfChild: ReturnType<typeof spawn> | undefined;
   const getContent = () => {
     let result: ReturnType<typeof buildSecretsFileContent>;
@@ -84,6 +165,7 @@ async function handleUpload(args: Array<string>) {
       process.exitCode = 1;
       return '';
     }
+    uploadedKeys = result.uploadedKeys;
     if (!summaryLogged) {
       summaryLogged = true;
       const varCount = result.varsInBuild.length;
@@ -140,6 +222,16 @@ async function handleUpload(args: Array<string>) {
   } finally {
     cleanup();
   }
+
+  if (prune.present && !process.exitCode && uploadedKeys) {
+    const profile = flagValue(args, '--profile');
+    await pruneSecrets({
+      workerName,
+      uploadedKeys,
+      dryRun: args.includes('--dry-run'),
+      profileArgs: profile ? ['--profile', profile] : [],
+    });
+  }
 }
 
 // --- main ---
@@ -153,6 +245,7 @@ async function main() {
     console.log('');
     console.log('Enhanced commands:');
     console.log('  deploy                  - uploads env as Cloudflare secrets (plain vars come from the build)');
+    console.log('                            --prune-secrets also deletes secrets no longer in your schema');
     console.log('  workers versions create - same, for a new version without deploying it');
     console.log('  previews deploy         - same, for a Preview deployment');
     console.log('');
