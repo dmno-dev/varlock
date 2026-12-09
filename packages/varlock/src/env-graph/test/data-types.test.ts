@@ -108,6 +108,73 @@ describe('port data type', () => {
   });
 });
 
+describe('email data type', () => {
+  async function checkEmail(value: string, typeArgs = '') {
+    const g = await loadAndResolve(outdent`
+      # @type=email${typeArgs}
+      MY_EMAIL=
+    `, { overrideValues: { MY_EMAIL: value } });
+    return g.configSchema.MY_EMAIL;
+  }
+
+  it('accepts any valid email domain when allowedDomains is omitted', async () => {
+    const item = await checkEmail('User@Other.example');
+    expect(item.isValid).toBe(true);
+    expect(item.resolvedValue).toBe('User@Other.example');
+  });
+
+  it('matches any listed domain case-insensitively without normalizing the value', async () => {
+    const item = await checkEmail('User@EXAMPLE.ORG', '(allowedDomains=[example.com, Example.org])');
+    expect(item.isValid).toBe(true);
+    expect(item.resolvedValue).toBe('User@EXAMPLE.ORG');
+  });
+
+  it('accepts a single domain and composes with normalize', async () => {
+    const item = await checkEmail('User@EXAMPLE.COM', '(allowedDomains=example.com, normalize=true)');
+    expect(item.isValid).toBe(true);
+    expect(item.resolvedValue).toBe('user@example.com');
+  });
+
+  it('accepts explicitly listed subdomains in nested email types', async () => {
+    const g = await loadAndResolve(outdent`
+      # @type=array(email(allowedDomains=[example.com, sub.example.com]))
+      CONTACTS=[user@example.com, user@sub.example.com]
+    `);
+    expect(g.configSchema.CONTACTS.isValid).toBe(true);
+  });
+
+  it.each([
+    'User@other.example',
+    'User@sub.example.com',
+    'User@notexample.com',
+    'User@example.com.other',
+    '"name@example.com"@other.example',
+  ])('rejects %s when the exact domain is not listed', async (value) => {
+    const item = await checkEmail(value, '(allowedDomains=[example.com])');
+    expect(item.validationErrors?.[0]?.message).toBe('Email domain is not in allowed list: example.com');
+  });
+
+  it('still validates the email syntax when given an allowlist', async () => {
+    const item = await checkEmail('User@@example.com', '(allowedDomains=[example.com])');
+    expect(item.validationErrors?.[0]?.message).toBe('Value must be a valid email address');
+  });
+
+  it.each([
+    ['[]', 'allowedDomains must not be empty'],
+    ['[example.com, true]', 'allowedDomains must be a domain name or an array of strings'],
+    ['false', 'allowedDomains must be a domain name or an array of strings'],
+    ['"[example.com]"', 'allowedDomains entries must be bare domain names'],
+    ['[example.com, ""]', 'allowedDomains entries must be bare domain names'],
+    ['["https://example.com"]', 'allowedDomains entries must be bare domain names'],
+    ['["example.com:443"]', 'allowedDomains entries must be bare domain names'],
+    ['["*.example.com"]', 'allowedDomains entries must be bare domain names'],
+    ['"example.com,example.org"', 'allowedDomains entries must be bare domain names'],
+  ])('rejects invalid allowlist %s', async (list, message) => {
+    const item = await checkEmail('User@example.com', `(allowedDomains=${list})`);
+    expect(item.validationErrors?.[0]?.message).toBe(message);
+  });
+});
+
 describe('url data type', () => {
   // these are warnings until the next major, when they become errors
   describe('strict checks', () => {

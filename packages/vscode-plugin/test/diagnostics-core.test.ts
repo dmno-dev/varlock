@@ -118,6 +118,27 @@ describe('diagnostics-core', () => {
     });
   });
 
+  it.each([
+    ['[example.org, Example.COM]', 'User@EXAMPLE.COM', undefined],
+    ['"example.com"', 'User@example.com', undefined],
+    ['[example.com]', '"name@other.example"@example.com', undefined],
+    ['[example.com]', 'User@sub.example.com', 'Email domain is not in allowed list: example.com'],
+    ['[example.com]', 'User@@example.com', 'Value must be a valid email address.'],
+    ['[]', 'User@example.com', '`allowedDomains` must not be empty.'],
+    ['[example.com, true]', 'User@example.com', '`allowedDomains` must be a domain name or an array of strings.'],
+    ['"[example.com]"', 'User@example.com', '`allowedDomains` entries must be bare domain names.'],
+    ['["*.example.com"]', 'User@example.com', '`allowedDomains` entries must be bare domain names.'],
+    ['$EMAIL_DOMAIN', 'User@example.com', undefined],
+    ['[example.org, $EMAIL_DOMAIN]', 'User@example.com', undefined],
+  ])('validates email with allowedDomains=%s and value %s', (allowedDomains, value, expected) => {
+    const document = createLineDocument([
+      `# @type=email(allowedDomains=${allowedDomains})`,
+      `MY_EMAIL=${value}`,
+    ]);
+    const typeInfo = getTypeInfoFromPrecedingComments(document, 1)!;
+    expect(validateStaticValue(typeInfo, value)).toBe(expected);
+  });
+
   it('ignores type info inside regular comments above an item', () => {
     const document = createLineDocument([
       '# mention @type=url(prependHttps=true) in docs only',
