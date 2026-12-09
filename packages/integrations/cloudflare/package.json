@@ -1,6 +1,6 @@
 {
   "name": "@varlock/cloudflare-integration",
-  "description": "Cloudflare Workers integration for varlock - deploy secrets via wrangler and auto-configure Vite",
+  "description": "Cloudflare Workers integration for varlock - deploy secrets via wrangler or cf and auto-configure Vite",
   "version": "1.6.5",
   "repository": {
     "type": "git",
@@ -33,7 +33,8 @@
     }
   },
   "bin": {
-    "varlock-wrangler": "./bin/varlock-wrangler.js"
+    "varlock-wrangler": "./bin/varlock-wrangler.js",
+    "varlock-cf": "./bin/varlock-cf.js"
   },
   "files": [
     "/bin",
@@ -66,6 +67,7 @@
     "varlock": "workspace:^1.26.0",
     "vite": ">=5",
     "wrangler": ">=3",
+    "cf": ">=1",
     "@cloudflare/vite-plugin": ">=1"
   },
   "peerDependenciesMeta": {
@@ -73,6 +75,9 @@
       "optional": true
     },
     "wrangler": {
+      "optional": true
+    },
+    "cf": {
       "optional": true
     },
     "@cloudflare/vite-plugin": {

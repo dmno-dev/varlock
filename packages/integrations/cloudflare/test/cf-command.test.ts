@@ -1,0 +1,109 @@
+import {
+  describe, expect, test, beforeEach, afterEach,
+} from 'vitest';
+import {
+  mkdirSync, mkdtempSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  buildSecretsFileContent, commandArgs, isUploadCommand, readBuildOutputWorkerEnv,
+} from '../src/cf-command';
+import { CF_SECRET_MAX_BYTES } from '../src/cli-env';
+
+describe('isUploadCommand', () => {
+  test.each([
+    [['deploy'], true],
+    [['deploy', '--dry-run'], true],
+    [['--mode', 'production', 'deploy'], true],
+    [['-m', 'staging', 'deploy', '--prebuilt'], true],
+    [['workers', 'versions', 'create'], true],
+    [['previews', 'deploy', '--preview-name', 'pr-1'], true],
+    [['dev'], false],
+    [['build'], false],
+    [['workers', 'versions', 'list'], false],
+    [['previews', 'list'], false],
+    [['workers', 'secrets', 'put', 'deploy'], false],
+  ])('%j -> %s', (args, expected) => {
+    expect(isUploadCommand(args)).toBe(expected);
+  });
+
+  test('ignores args after --', () => {
+    expect(commandArgs(['build', '--', 'deploy'])).toEqual(['build']);
+  });
+});
+
+function loaded(config: Record<string, { value: unknown, isSensitive: boolean }>) {
+  const graph = { sources: [], config };
+  return { json: JSON.stringify(graph), graph };
+}
+
+describe('buildSecretsFileContent', () => {
+  const env = loaded({
+    PUBLIC: { value: 'p', isSensitive: false },
+    CHANGED: { value: 'new', isSensitive: false },
+    NUM: { value: 42, isSensitive: false },
+    SECRET: { value: 's', isSensitive: true },
+    UNSET: { value: undefined, isSensitive: true },
+  });
+
+  test('skips plain vars the build already carries with the same value', () => {
+    const result = buildSecretsFileContent(env, { blob: env.json }, {
+      PUBLIC: { type: 'text', value: 'p' },
+      CHANGED: { type: 'text', value: 'old' },
+      NUM: { type: 'text', value: '42' },
+      SECRET: { type: 'secret' },
+    });
+    const secrets = JSON.parse(result.content);
+    expect(Object.keys(secrets).sort()).toEqual(['CHANGED', 'SECRET', '__VARLOCK_ENV']);
+    expect(secrets.CHANGED).toBe('new');
+    expect(result.varsInBuild.sort()).toEqual(['NUM', 'PUBLIC']);
+    expect(result.nonSensitiveAsSecrets).toEqual(['CHANGED']);
+  });
+
+  test('uploads everything as secrets when there is no build output', () => {
+    const secrets = JSON.parse(buildSecretsFileContent(env, { blob: env.json }, undefined).content);
+    expect(secrets).toEqual({
+      PUBLIC: 'p', CHANGED: 'new', NUM: '42', SECRET: 's', __VARLOCK_ENV: env.json,
+    });
+  });
+
+  test('includes the encryption key', () => {
+    const secrets = JSON.parse(buildSecretsFileContent(env, { blob: 'varlock:v1:x', encryptionKey: 'k' }, undefined).content);
+    expect(secrets._VARLOCK_ENV_KEY).toBe('k');
+    expect(secrets.__VARLOCK_ENV).toBe('varlock:v1:x');
+  });
+
+  test('splits a large blob into chunks with a pointer in __VARLOCK_ENV', () => {
+    const blob = 'x'.repeat(CF_SECRET_MAX_BYTES * 2 + 10);
+    const secrets = JSON.parse(buildSecretsFileContent(env, { blob }, undefined).content);
+    expect(secrets.__VARLOCK_ENV).toBe('varlock:chunked:3');
+    expect(secrets.__VARLOCK_ENV_0 + secrets.__VARLOCK_ENV_1 + secrets.__VARLOCK_ENV_2).toBe(blob);
+    expect(secrets.__VARLOCK_ENV_CHUNKS).toBeUndefined();
+  });
+});
+
+describe('readBuildOutputWorkerEnv', () => {
+  let dir: string;
+  const writeWorker = (workerDir: string, config: object) => {
+    const p = path.join(dir, '.cloudflare/output/v1/workers', workerDir);
+    mkdirSync(p, { recursive: true });
+    writeFileSync(path.join(p, 'worker.config.json'), JSON.stringify(config));
+  };
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'varlock-cf-test-'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test('returns undefined without build output', () => {
+    expect(readBuildOutputWorkerEnv(dir)).toBeUndefined();
+  });
+
+  test('reads the default worker, or a named one', () => {
+    writeWorker('default', { name: 'main', env: { A: { type: 'text', value: '1' } } });
+    writeWorker('aux_dir', { name: 'aux', env: { B: { type: 'text', value: '2' } } });
+    expect(readBuildOutputWorkerEnv(dir)).toEqual({ A: { type: 'text', value: '1' } });
+    expect(readBuildOutputWorkerEnv(dir, 'aux')).toEqual({ B: { type: 'text', value: '2' } });
+    expect(readBuildOutputWorkerEnv(dir, 'missing')).toBeUndefined();
+  });
+});

@@ -7,6 +7,7 @@ export default defineConfig({
     'src/sveltekit.ts',
     'src/init.ts',
     'src/varlock-wrangler.ts',
+    'src/varlock-cf.ts',
     'src/shared-ssr-entry-code.ts',
   ],
 

@@ -1,8 +1,9 @@
 // Code injected at the top of the SSR entry module so varlock can load its
 // resolved env from Cloudflare bindings at runtime.
 //
-// The `__VARLOCK_ENV` binding (or `__VARLOCK_ENV_CHUNKS` + `__VARLOCK_ENV_<n>`
-// chunks when >5KB) is uploaded by `varlock-wrangler deploy`. The body below
+// The `__VARLOCK_ENV` binding (or `__VARLOCK_ENV_<n>` chunks when >5KB, located
+// via `__VARLOCK_ENV_CHUNKS` or a `varlock:chunked:<n>` value) is uploaded by
+// `varlock-wrangler deploy` / `varlock-cf deploy`. The body below
 // reads whichever form is present and stashes the parsed JSON on
 // `globalThis.__varlockLoadedEnv` for `initVarlockEnv()` to pick up.
 //
@@ -21,12 +22,16 @@ export const CLOUDFLARE_SSR_ENTRY_CODE = `
     ({ env: __cfEnv } = await import('cloudflare:workers'));
   } catch {}
   let __varlockEnvJson;
-  if (__cfEnv?.__VARLOCK_ENV) {
+  // varlock-cf points at chunks from __VARLOCK_ENV itself ("varlock:chunked:<n>"),
+  // varlock-wrangler uses a separate __VARLOCK_ENV_CHUNKS count
+  const __chunkedMatch = /^varlock:chunked:(\\d+)$/.exec(__cfEnv?.__VARLOCK_ENV ?? "");
+  if (__cfEnv?.__VARLOCK_ENV && !__chunkedMatch) {
     __varlockEnvJson = __cfEnv.__VARLOCK_ENV;
-  } else if (__cfEnv?.__VARLOCK_ENV_CHUNKS) {
-    const n = parseInt(__cfEnv.__VARLOCK_ENV_CHUNKS, 10);
+  } else if (__chunkedMatch || __cfEnv?.__VARLOCK_ENV_CHUNKS) {
+    const __chunkCount = __chunkedMatch ? __chunkedMatch[1] : __cfEnv.__VARLOCK_ENV_CHUNKS;
+    const n = parseInt(__chunkCount, 10);
     if (!Number.isFinite(n) || n < 1 || n > 1000) {
-      throw new Error("[varlock] invalid __VARLOCK_ENV_CHUNKS: " + __cfEnv.__VARLOCK_ENV_CHUNKS);
+      throw new Error("[varlock] invalid __VARLOCK_ENV chunk count: " + __chunkCount);
     }
     const parts = [];
     for (let i = 0; i < n; i++) {

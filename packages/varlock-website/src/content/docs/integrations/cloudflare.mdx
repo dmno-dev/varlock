@@ -13,10 +13,10 @@ import InstallJsDepsWidget from '@/components/InstallJsDepsWidget.astro';
 
 Varlock manages environment variables in Cloudflare Workers with validation, type safety, and security features that go beyond Cloudflare's built-in environment variable and secrets handling.
 
-Our integration relies on using `varlock-wrangler`, a thin wrapper around `wrangler` that automatically resolves and uploads your env vars as Cloudflare secrets and vars during deployment, and injects them into miniflare during local dev.
+Our integration relies on using `varlock-wrangler`, a thin wrapper around `wrangler` that automatically resolves and uploads your env vars as Cloudflare secrets and vars during deployment, and injects them into miniflare during local dev. If you use Cloudflare's newer [`cf` CLI](https://github.com/cloudflare/cf) with `cloudflare.config.ts`, use `varlock-cf` instead (see [Approach 3](#approach-3-with-the-cf-cli)).
 
 :::caution[Requires `nodejs_compat`]
-Varlock relies on a handful of `node:*` built-ins at runtime, so your worker must opt into Cloudflare's Node.js compatibility layer. Add `nodejs_compat` to your `compatibility_flags` in `wrangler.toml` / `wrangler.json`. Without it, the worker will fail to start with "Cannot resolve 'node:...'" errors.
+Varlock relies on a handful of `node:*` built-ins at runtime, so your worker must opt into Cloudflare's Node.js compatibility layer. Add `nodejs_compat` to your `compatibility_flags` in `wrangler.toml` / `wrangler.json` (or `compatibilityFlags` in `cloudflare.config.ts`). Without it, the worker will fail to start with "Cannot resolve 'node:...'" errors.
 
 ```json title="wrangler.json"
 {
@@ -27,12 +27,13 @@ Varlock relies on a handful of `node:*` built-ins at runtime, so your worker mus
 
 ## Choosing an approach
 
-All paths use the same `.env.schema` and `varlock-wrangler deploy` for production uploads. The difference is how env reaches your worker during **local dev** and **build**:
+All paths use the same `.env.schema`, and `varlock-wrangler deploy` (or `varlock-cf deploy`) for production uploads. The difference is how env reaches your worker during **local dev** and **build**:
 
 | Approach | Best when | Dev / build |
 |----------|-----------|-------------|
 | **[`varlock-wrangler`](#approach-1-using-varlock-wrangler)** | Plain Workers, minimal tooling | `varlock-wrangler dev` injects env via FIFO and watches `.env` files; `varlock-wrangler deploy` uploads vars + secrets |
 | **[Vite plugin](#approach-2-with-the-vite-plugin)** | Already using [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/) | `vite dev` injects into miniflare automatically; `vite build` + `varlock-wrangler deploy` |
+| **[`cf` CLI](#approach-3-with-the-cf-cli)** | Projects using Cloudflare's `cf` CLI and `cloudflare.config.ts` (Vite plugin v2) | `cf dev` / `cf build` get env from the Vite plugin; `varlock-cf deploy` uploads secrets |
 | **[Astro adapter](/integrations/astro/#deploying-to-cloudflare-workers)** | Astro with [`@astrojs/cloudflare`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/) | `@varlock/astro-integration` auto-detects the adapter; `astro dev` works as-is; `astro build` + `varlock-wrangler deploy` |
 | **[SvelteKit](/integrations/sveltekit/#setup-for-cloudflare-workers)** | SvelteKit with [`@sveltejs/adapter-cloudflare`](https://svelte.dev/docs/kit/adapter-cloudflare) | `@varlock/vite-integration` auto-detects the adapter; `vite dev` via an SSR entry loader; `vite build` + `varlock-wrangler deploy` |
 
@@ -196,6 +197,71 @@ Your secrets will no longer be bundled into the JS artifact. They'll be stored i
 
 ----
 
+## Approach 3: With the `cf` CLI
+
+Cloudflare's [`cf` CLI](https://github.com/cloudflare/cf) configures Workers with `cloudflare.config.ts` instead of a wrangler config, and builds with [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/) v2. Use `varlockCloudflareVitePlugin()` in your Vite config as in [Approach 2](#approach-2-with-the-vite-plugin), and `varlock-cf` (a thin wrapper around `cf`) to deploy.
+
+### Setup
+
+<Steps>
+
+1. **Install packages**
+    <InstallJsDepsWidget packages="@varlock/cloudflare-integration varlock" />
+
+    `cf` and `@cloudflare/vite-plugin` v2 are already installed in projects created with `cf init`.
+
+1. **Run `varlock init` to set up your `.env.schema` file**
+
+    <ExecCommandWidget command="varlock init" showBinary={false} />
+
+1. **Update your Vite config**
+
+    Replace the `cloudflare()` plugin with `varlockCloudflareVitePlugin()`:
+
+    ```diff lang="ts" title="vite.config.ts"
+    -import { cloudflare } from '@cloudflare/vite-plugin';
+    +import { varlockCloudflareVitePlugin } from '@varlock/cloudflare-integration';
+
+    export default defineConfig({
+      plugins: [
+    -    cloudflare(),
+    +    varlockCloudflareVitePlugin(),
+      ],
+    });
+    ```
+
+    You don't need to declare your varlock-managed values in `cloudflare.config.ts`. The plugin adds them to the worker's `env` for you. Keep your other bindings (KV, D1, and so on) there as usual.
+
+1. **Deploy with `varlock-cf`**
+
+    ```diff lang="json" title="package.json" add="varlock-"
+    {
+      "scripts": {
+        "dev": "cf dev",
+        "build": "cf build",
+        "deploy": "varlock-cf deploy"
+      }
+    }
+    ```
+
+    `cf dev` and `cf build` run Vite, so they don't need the wrapper.
+
+</Steps>
+
+### How it works
+
+- **In dev** (`cf dev` / `vite dev`): all resolved values are added to the worker's `env` as plain-text bindings, along with the `__VARLOCK_ENV` blob. Nothing is read from `.env` files by Cloudflare's tooling.
+- **At build time** (`cf build` / `vite build`): non-sensitive values are added as plain-text bindings, so they are recorded in the Build Output (`.cloudflare/output/`) and deploy as Cloudflare vars. Sensitive values and `__VARLOCK_ENV` are only declared as secrets there (names, never values).
+- **In production**: `varlock-cf deploy` passes the sensitive values and `__VARLOCK_ENV` to `cf` via `--secrets-file`. `vite preview` gets the same values in memory.
+
+`cf deploy` has no `--var` flag, so plain vars can only come from the build. If a non-sensitive value isn't in the build output (for example you use `cloudflare()` directly, or the value changed after the build), `varlock-cf deploy` uploads it as a secret instead and lists it in its output.
+
+:::caution[Secrets are never removed on deploy]
+`cf` keeps a Worker's existing secrets on every deploy, so removing a sensitive item from your schema does not delete the secret on Cloudflare. Delete it with `cf workers secrets delete` if you need to. Vars are always replaced with the ones in the build.
+:::
+
+----
+
 ## `varlock-wrangler` CLI
 
 `varlock-wrangler` is a thin wrapper around `wrangler`. It enhances the commands below; everything else (`tail`, `secret list`, etc.) is passed through unchanged, so you can use `varlock-wrangler` everywhere or just for these commands.
@@ -229,6 +295,22 @@ On Unix, secrets are passed to wrangler commands via a named pipe (FIFO) and nev
 ### `varlock-wrangler types`
 
 Generates Cloudflare Worker types (the `Env` interface) including all varlock-managed environment variables, so your `env.MY_VAR` access is properly typed alongside other Cloudflare bindings (KV, D1, etc.).
+</div>
+</div>
+
+----
+
+## `varlock-cf` CLI
+
+`varlock-cf` is a thin wrapper around Cloudflare's `cf` CLI. It enhances the commands below and passes everything else (`dev`, `build`, `workers tail`, and so on) through unchanged.
+
+<div class="reference-docs">
+<div>
+### `varlock-cf deploy` / `workers versions create` / `previews deploy`
+
+Resolves your environment variables, then passes sensitive values, the `__VARLOCK_ENV` blob, and any non-sensitive values missing from the Build Output to `cf` via `--secrets-file`. The file is a named pipe whose content is computed when `cf` reads it, after its build step, so it reflects the build being deployed. Don't pass `--secrets-file` yourself. Works with `--prebuilt`, `--dry-run`, `--worker`, and `--mode`.
+
+On Windows, a temporary file is used instead, deleted after the command exits, and non-sensitive values are always uploaded as secrets.
 </div>
 </div>
 

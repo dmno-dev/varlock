@@ -63,3 +63,37 @@ describe('CLOUDFLARE_SSR_ENTRY_CODE', () => {
     }
   });
 });
+
+describe('CLOUDFLARE_SSR_ENTRY_CODE chunked env', () => {
+  const half = Math.ceil(serializedEnv.length / 2);
+  const parts = [serializedEnv.slice(0, half), serializedEnv.slice(half)];
+
+  it('reassembles chunks counted by __VARLOCK_ENV_CHUNKS (varlock-wrangler)', async () => {
+    const result = await runEntryCode({
+      __VARLOCK_ENV_CHUNKS: '2', __VARLOCK_ENV_0: parts[0], __VARLOCK_ENV_1: parts[1],
+    });
+    expect(result.loaded).toEqual(JSON.parse(serializedEnv));
+  });
+
+  it('reassembles chunks pointed at by a varlock:chunked value (varlock-cf)', async () => {
+    const result = await runEntryCode({
+      __VARLOCK_ENV: 'varlock:chunked:2', __VARLOCK_ENV_0: parts[0], __VARLOCK_ENV_1: parts[1],
+    });
+    expect(result.loaded).toEqual(JSON.parse(serializedEnv));
+  });
+
+  it('prefers the varlock:chunked pointer over a stale __VARLOCK_ENV_CHUNKS count', async () => {
+    const result = await runEntryCode({
+      __VARLOCK_ENV: 'varlock:chunked:2',
+      __VARLOCK_ENV_CHUNKS: '5',
+      __VARLOCK_ENV_0: parts[0],
+      __VARLOCK_ENV_1: parts[1],
+    });
+    expect(result.loaded).toEqual(JSON.parse(serializedEnv));
+  });
+
+  it('throws when a pointed-at chunk is missing', async () => {
+    await expect(runEntryCode({ __VARLOCK_ENV: 'varlock:chunked:2', __VARLOCK_ENV_0: parts[0] }))
+      .rejects.toThrow(/missing chunk __VARLOCK_ENV_1/);
+  });
+});
