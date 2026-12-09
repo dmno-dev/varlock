@@ -291,6 +291,13 @@ export const WORKS_WITH_TILES: Array<WorksWithTile> = [
     category: 'secrets',
   },
   {
+    id: 'digitalocean-secrets',
+    title: 'DigitalOcean Secrets Manager',
+    icon: 'simple-icons:digitalocean',
+    href: '/plugins/digitalocean-secrets/',
+    category: 'secrets',
+  },
+  {
     id: 'google-secret-manager',
     title: 'GCP Secret Manager',
     icon: 'simple-icons:googlecloud',

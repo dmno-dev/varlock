@@ -316,6 +316,19 @@
         "varlock": "workspace:^",
       },
     },
+    "packages/plugins/digitalocean-secrets": {
+      "name": "@varlock/digitalocean-secrets-plugin",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@types/node": "catalog:",
+        "tsdown": "catalog:",
+        "varlock": "workspace:^",
+        "vitest": "catalog:",
+      },
+      "peerDependencies": {
+        "varlock": "workspace:^",
+      },
+    },
     "packages/plugins/doppler": {
       "name": "@varlock/doppler-plugin",
       "version": "2.0.2",
@@ -1680,6 +1693,8 @@
     "@varlock/cloudflare-integration": ["@varlock/cloudflare-integration@workspace:packages/integrations/cloudflare"],
 
     "@varlock/dashlane-plugin": ["@varlock/dashlane-plugin@workspace:packages/plugins/dashlane"],
+
+    "@varlock/digitalocean-secrets-plugin": ["@varlock/digitalocean-secrets-plugin@workspace:packages/plugins/digitalocean-secrets"],
 
     "@varlock/doppler-plugin": ["@varlock/doppler-plugin@workspace:packages/plugins/doppler"],
 

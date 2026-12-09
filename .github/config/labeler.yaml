@@ -47,6 +47,9 @@
 "plugin:bitwarden":
 - changed-files:
   - any-glob-to-any-file: 'packages/plugins/bitwarden/**'
+"plugin:digitalocean-secrets":
+- changed-files:
+  - any-glob-to-any-file: 'packages/plugins/digitalocean-secrets/**'
 "plugin:google-secret-manager":
 - changed-files:
   - any-glob-to-any-file: 'packages/plugins/google-secret-manager/**'
