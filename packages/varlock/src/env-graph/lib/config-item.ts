@@ -773,7 +773,11 @@ export class ConfigItem {
       for (const def of this.defs) {
         const defaultSensitiveDec = def.source?.getRootDec('defaultSensitive');
         if (!defaultSensitiveDec) continue;
-        if (!defaultSensitiveDec.decValueResolver) throw new Error('expected defaultSensitive to have a value resolver');
+        // items can be early-resolved (e.g. as a dependency of @disable) before their source
+        // has processed its root decorators, so make sure this one is processed (no-op if it already was)
+        await defaultSensitiveDec.process();
+        // no resolver means processing failed, and the error is already recorded on the decorator
+        if (!defaultSensitiveDec.decValueResolver) continue;
 
         if (defaultSensitiveDec.decValueResolver.fnName === 'inferFromPrefix') {
           const prefix = defaultSensitiveDec.decValueResolver.arrArgs![0].staticValue;

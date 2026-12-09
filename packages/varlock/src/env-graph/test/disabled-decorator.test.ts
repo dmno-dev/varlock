@@ -38,4 +38,41 @@ describe('@disable root decorator', () => {
     `,
     expectError: true,
   }));
+
+  // the @disable condition early-resolves its dependencies before the source's
+  // other root decorators are processed, which used to crash on @defaultSensitive
+  describe('conditional @disable combined with @defaultSensitive', () => {
+    const envFile = outdent`
+      # @disable=not($VARLOCK_IS_CI)
+      # @defaultSensitive=false
+      # ---
+      # @internal
+      VARLOCK_IS_CI=
+      EXAMPLE=hello
+    `;
+    it('disables the source when the condition is true', envFilesTest({
+      envFile,
+      overrideValues: { VARLOCK_IS_CI: 'false' },
+      expectNotInSchema: ['EXAMPLE'],
+    }));
+    it('loads items as non-sensitive when the condition is false', envFilesTest({
+      envFile,
+      overrideValues: { VARLOCK_IS_CI: 'true' },
+      expectValues: { EXAMPLE: 'hello' },
+      expectSensitive: { EXAMPLE: false },
+    }));
+    it('works with inferFromPrefix', envFilesTest({
+      envFile: outdent`
+        # @disable=not($VARLOCK_IS_CI)
+        # @defaultSensitive=inferFromPrefix(PUBLIC_)
+        # ---
+        # @internal
+        VARLOCK_IS_CI=
+        PUBLIC_FOO=hello
+        SECRET_FOO=shh
+      `,
+      overrideValues: { VARLOCK_IS_CI: 'true' },
+      expectSensitive: { PUBLIC_FOO: false, SECRET_FOO: true },
+    }));
+  });
 });
