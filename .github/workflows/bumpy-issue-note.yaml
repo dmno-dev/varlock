@@ -1,32 +1,39 @@
 name: Bumpy issue note
 
 # When a PR that closes linked issues is merged, GitHub auto-closes those
-# issues — but the fix isn't published yet. This workflow leaves a note on each
+# issues, but the fix isn't published yet. This workflow leaves a note on each
 # auto-closed issue clarifying that the change ships in the next release.
 #
-# SECURITY: runs on `pull_request_target` (trusted context with an `issues:write`
-# token) and NEVER checks out or executes PR code — it only calls `gh`, resolving
-# the linked issues from the trusted event payload.
+# Runs on `push` to main (GitHub restricts `pull_request_target` on public
+# repositories) and finds the PR whose merge produced the pushed commit.
+#
+# SECURITY: `push` to main is a trusted context with an `issues:write` token. It
+# NEVER checks out or executes code: it only calls `gh`, resolving the merged PR
+# and its linked issues from the GitHub API.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
 
 permissions:
   issues: write
+  pull-requests: read
 
 jobs:
   note:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
       - name: Comment on auto-closed issues
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # The merged PR whose merge commit is the pushed head commit. Direct
+          # pushes to main have no such PR.
+          PR=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq "[.[] | select(.merged_at != null and .merge_commit_sha == \"$SHA\") | .number] | first // empty")
+          [ -z "$PR" ] && { echo "Commit $SHA was not produced by merging a PR."; exit 0; }
           issues=$(gh api graphql \
             -f query='
               query($owner: String!, $repo: String!, $pr: Int!) {
