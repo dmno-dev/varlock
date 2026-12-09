@@ -861,9 +861,13 @@ const EnumDataType = createEnvGraphDataType(
 );
 
 const EMAIL_REGEX = /^(([^<>()[\]\\.,;:\s@"]+(\.[^<>()[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
+// Keep in step with validateEmailValue in packages/vscode-plugin/src/diagnostics-core.ts.
+const EMAIL_DOMAIN_REGEX = /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z]{2,63}$/i;
 const EmailDataType = createEnvGraphDataType(
   (settings?: {
     normalize?: boolean
+    /** Allowed email domains. A bare string is treated as a single domain. */
+    allowedDomains?: Array<string> | string
   }) => ({
     name: 'email',
     icon: 'iconoir:at-sign',
@@ -876,10 +880,24 @@ const EmailDataType = createEnvGraphDataType(
       return val;
     },
     validate(val) {
-      // check if it's a valid email - which could def have some edge case issues
-      const result = EMAIL_REGEX.test(val);
-      if (result) return true;
-      return new ValidationError('Value must be a valid email address');
+      if (!EMAIL_REGEX.test(val)) return new ValidationError('Value must be a valid email address');
+      const rawAllowedDomains = settings?.allowedDomains;
+      if (rawAllowedDomains === undefined) return true;
+      const domains = _.isString(rawAllowedDomains) ? [rawAllowedDomains] : rawAllowedDomains;
+      if (!Array.isArray(domains) || domains.some((domain) => !_.isString(domain))) {
+        return new ValidationError('allowedDomains must be a domain name or an array of strings');
+      }
+      if (!domains.length) return new ValidationError('allowedDomains must not be empty');
+      const normalizedDomains = domains.map((domain) => domain.trim().toLowerCase());
+      if (normalizedDomains.some((domain) => domain.length > 253 || !EMAIL_DOMAIN_REGEX.test(domain))) {
+        return new ValidationError('allowedDomains entries must be bare domain names');
+      }
+      // A quoted local part can contain @, so use the last one after checking the syntax.
+      const domain = val.slice(val.lastIndexOf('@') + 1).toLowerCase();
+      if (!normalizedDomains.includes(domain)) {
+        return new ValidationError(`Email domain is not in allowed list: ${normalizedDomains.join(', ')}`);
+      }
+      return true;
     },
   }),
 );

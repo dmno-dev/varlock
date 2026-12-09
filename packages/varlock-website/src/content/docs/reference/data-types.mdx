@@ -243,10 +243,14 @@ LEVEL=2
 ### `email`
 **Options:**
 - `normalize` (boolean): Convert email to lowercase
+- `allowedDomains` (string or string[]): Allow only the listed domains. Matches the entire domain after `@`, ignoring case even if `normalize` is off. List any allowed subdomains explicitly. Use bare domain names without `@`, wildcards, or ports. A single domain can be written as a string. An empty list is invalid. If omitted, no domain restriction applies.
 
 ```env-spec
 # @type=email(normalize=true)
 MY_EMAIL=User@Example.com
+
+# @type=email(allowedDomains=[example.com, example.org])
+SUPPORT_EMAIL=support@example.com
 ```
 </div>
 

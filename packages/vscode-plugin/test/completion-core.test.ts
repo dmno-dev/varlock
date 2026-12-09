@@ -181,4 +181,12 @@ describe('completion-core', () => {
     expect(getTypeOptionDataType(DATA_TYPES, ' @required @type=email(norm')?.name).toBe('email');
     expect(getTypeOptionDataType(DATA_TYPES, ' @required @type=email')).toBeUndefined();
   });
+
+  it('offers an array snippet for email allowedDomains', () => {
+    const emailType = getTypeOptionDataType(DATA_TYPES, ' @type=email(allowed');
+    expect(emailType?.optionSnippets).toContainEqual(expect.objectContaining({
+      name: 'allowedDomains',
+      insertText: expect.stringMatching(/^allowedDomains=\[/),
+    }));
+  });
 });

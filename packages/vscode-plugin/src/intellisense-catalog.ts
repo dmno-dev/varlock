@@ -410,9 +410,12 @@ export const DATA_TYPES: Array<DataTypeInfo> = [
   {
     name: 'email',
     summary: 'Email address.',
-    documentation: 'Example: `@type=email(normalize=true)`.',
+    documentation: 'Example: `@type=email(allowedDomains=[example.com], normalize=true)`.',
     insertText: 'email',
-    optionSnippets: [{ name: 'normalize', insertText: `normalize=${booleanChoiceSnippet()}`, documentation: 'Lowercase the email before validation.' }],
+    optionSnippets: [
+      { name: 'normalize', insertText: `normalize=${booleanChoiceSnippet()}`, documentation: 'Lowercase the email before validation.' },
+      { name: 'allowedDomains', insertText: 'allowedDomains=[${1:example.com}]', documentation: 'Restrict the part after `@` to one or more domains. Matches are exact and case-insensitive; list subdomains separately.' },
+    ],
   },
   {
     name: 'ip',

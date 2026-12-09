@@ -185,7 +185,7 @@ export function parseBooleanOption(value: string | boolean | undefined) {
   return undefined;
 }
 
-export function parseTypeOptions(input: string) {
+export function parseTypeOptions(input: string, keepQuotedOption?: string) {
   return Object.fromEntries(
     splitCommaSeparatedArgs(input)
       .map((part) => {
@@ -196,7 +196,7 @@ export function parseTypeOptions(input: string) {
         const rawValue = part.slice(separatorIndex + 1).trim();
         if (!key) return undefined;
 
-        return [key, unquote(rawValue)] as const;
+        return [key, key === keepQuotedOption ? rawValue : unquote(rawValue)] as const;
       })
       .filter(Boolean) as Array<readonly [string, string]>,
   );
@@ -244,7 +244,7 @@ export function getTypeInfoFromPrecedingComments(document: LineDocument, lineNum
     return {
       name: match[1],
       args: [],
-      options: parseTypeOptions(match[2] ?? ''),
+      options: parseTypeOptions(match[2] ?? '', match[1] === 'email' ? 'allowedDomains' : undefined),
     } satisfies TypeInfo;
   }
 
@@ -654,6 +654,31 @@ function checkTimeZoneName(value: string): string | undefined {
   return undefined;
 }
 
+// Mirrors the runtime email validator in packages/varlock/src/env-graph/lib/data-types.ts.
+const EMAIL_REGEX = /^(([^<>()[\]\\.,;:\s@"]+(\.[^<>()[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
+const EMAIL_DOMAIN_REGEX = /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z]{2,63}$/i;
+function validateEmailValue(value: string, options: TypeInfo['options']) {
+  if (!EMAIL_REGEX.test(value)) return 'Value must be a valid email address.';
+  const raw = options.allowedDomains;
+  if (raw === undefined || raw === 'undefined') return undefined;
+  if (typeof raw !== 'string') return '`allowedDomains` must be a domain name or an array of strings.';
+  const trimmed = raw.trim();
+  const entries = trimmed.startsWith('[') && trimmed.endsWith(']')
+    ? splitCommaSeparatedArgs(trimmed.slice(1, -1)) : [trimmed];
+  // Leave resolver-valued options and members to runtime validation.
+  if (entries.some((entry) => !entry.startsWith("'") && (isDynamicValue(entry) || /\$\{/.test(entry)))) return undefined;
+  if (entries.some((entry) => typeof autoCoerce(entry) !== 'string')) {
+    return '`allowedDomains` must be a domain name or an array of strings.';
+  }
+  if (!entries.length) return '`allowedDomains` must not be empty.';
+  const domains = entries.map((entry) => unquote(entry).trim().toLowerCase());
+  if (domains.some((domain) => domain.length > 253 || !EMAIL_DOMAIN_REGEX.test(domain))) {
+    return '`allowedDomains` entries must be bare domain names.';
+  }
+  const domain = value.slice(value.lastIndexOf('@') + 1).toLowerCase();
+  return domains.includes(domain) ? undefined : `Email domain is not in allowed list: ${domains.join(', ')}`;
+}
+
 export function validateStaticValue(typeInfo: TypeInfo, value: string) {
   switch (typeInfo.name) {
     case 'string':
@@ -665,9 +690,7 @@ export function validateStaticValue(typeInfo: TypeInfo, value: string) {
         ? undefined
         : 'Value must be a boolean.';
     case 'email':
-      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
-        ? undefined
-        : 'Value must be a valid email address.';
+      return validateEmailValue(value, typeInfo.options);
     case 'url':
       return validateUrlValue(value, typeInfo.options);
     case 'domain':
