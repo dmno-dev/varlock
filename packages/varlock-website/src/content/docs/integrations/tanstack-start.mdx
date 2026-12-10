@@ -109,6 +109,8 @@ If you're deploying your TanStack Start app to Cloudflare Workers, use `varlockC
     }
     ```
 
+    If you use Cloudflare's `cf` CLI with a `cloudflare.config.ts`, deploy with `varlock-cf deploy` instead. See [the `cf` CLI setup](/integrations/cloudflare/#approach-3-with-the-cf-cli).
+
     If you deploy via [Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) instead of a local/CI script, override the deploy command in your Cloudflare dashboard under **Settings → Build → Deploy command**. See [Workers Builds](#deploying-via-cloudflare-workers-builds) below.
 
 </Steps>

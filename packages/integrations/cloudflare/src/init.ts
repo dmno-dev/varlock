@@ -26,12 +26,16 @@ try {
 
 // load __VARLOCK_ENV — may be a single binding or split into chunks if >5KB
 let __varlockEnvJson: string | undefined;
-if (__cfEnv?.__VARLOCK_ENV) {
+// varlock-cf points at chunks from __VARLOCK_ENV itself ("varlock:chunked:<n>"),
+// varlock-wrangler uses a separate __VARLOCK_ENV_CHUNKS count
+const chunkedMatch = /^varlock:chunked:(\d+)$/.exec((__cfEnv?.__VARLOCK_ENV as string | undefined) ?? '');
+if (__cfEnv?.__VARLOCK_ENV && !chunkedMatch) {
   __varlockEnvJson = __cfEnv.__VARLOCK_ENV as string;
-} else if (__cfEnv?.__VARLOCK_ENV_CHUNKS) {
-  const chunkCount = parseInt(__cfEnv.__VARLOCK_ENV_CHUNKS as string, 10);
+} else if (chunkedMatch || __cfEnv?.__VARLOCK_ENV_CHUNKS) {
+  const chunkCountValue = chunkedMatch ? chunkedMatch[1] : __cfEnv!.__VARLOCK_ENV_CHUNKS as string;
+  const chunkCount = parseInt(chunkCountValue, 10);
   if (!Number.isFinite(chunkCount) || chunkCount < 1 || chunkCount > 1000) {
-    throw new Error(`[varlock] invalid __VARLOCK_ENV_CHUNKS value: ${__cfEnv.__VARLOCK_ENV_CHUNKS}`);
+    throw new Error(`[varlock] invalid __VARLOCK_ENV chunk count: ${chunkCountValue}`);
   }
   const parts: Array<string> = [];
   for (let i = 0; i < chunkCount; i++) {

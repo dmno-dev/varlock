@@ -115,13 +115,15 @@ export class FrameworkTestEnv {
     // Allow known native packages that need postinstall scripts.
     // minimumReleaseAge is 0 here (matching bunfig.toml) so framework tests can use
     // recently published versions (e.g. new Astro majors) without waiting 72h.
+    // pnpm 12 only reads `allowBuilds` (and fails the install on unapproved scripts), older
+    // versions only `onlyBuiltDependencies`, so write both.
+    const builtDependencies = ['esbuild', 'sharp', 'lightningcss', 'workerd'];
     writeFileSync(join(this.dir, 'pnpm-workspace.yaml'), [
       'minimumReleaseAge: 0',
       'onlyBuiltDependencies:',
-      '  - esbuild',
-      '  - sharp',
-      '  - lightningcss',
-      '  - workerd',
+      ...builtDependencies.map((dep) => `  - ${dep}`),
+      'allowBuilds:',
+      ...builtDependencies.map((dep) => `  ${dep}: true`),
       '',
     ].join('\n'));
     writeFileSync(join(this.dir, '.npmrc'), 'ignore-workspace-root-check=true\n');

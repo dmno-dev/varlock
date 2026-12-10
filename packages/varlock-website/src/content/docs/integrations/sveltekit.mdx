@@ -116,6 +116,44 @@ If your SvelteKit app is fully static (no SSR, typically using `@sveltejs/adapte
 - **In production**: The SvelteKit SSR bundle has a `cloudflare:workers` runtime loader injected at the top of its server entry. At worker boot, it reads the `__VARLOCK_ENV` binding and hydrates varlock's runtime. The loader imports `cloudflare:workers` dynamically and skips itself when that import fails, so SvelteKit's Node-side postbuild steps (prerender, fallback) still run.
 - `varlock-wrangler deploy` uploads non-sensitive values as Cloudflare vars and sensitive values as secrets.
 
+### adapter-cloudflare 10 and the `cf` CLI
+
+`@sveltejs/adapter-cloudflare` 10 configures the Worker from `cloudflare.config.ts` and deploys with Cloudflare's [`cf` CLI](/integrations/cloudflare/#approach-3-with-the-cf-cli) instead of wrangler. Keep `varlockVitePlugin()` as above, and make two changes:
+
+<Steps>
+
+1. **Declare varlock's env in `cloudflare.config.ts`**
+
+    The adapter calls `cloudflare()` from `@cloudflare/vite-plugin` itself, so varlock can't add bindings through the Vite config. Spread [`varlockEnv()`](/integrations/cloudflare/#declaring-env-in-cloudflareconfigts) into the Worker's `env` instead:
+
+    ```ts title="cloudflare.config.ts" ins={2,7}
+    import { defineConfig } from 'cf/config';
+    import { varlockEnv } from '@varlock/cloudflare-integration/config';
+
+    export default defineConfig({
+      worker: {
+        name: 'my-app',
+        env: { ...varlockEnv() },
+      },
+    });
+    ```
+
+    Without it, `vite preview` fails with `no __VARLOCK_ENV binding found`, and every value deploys as a secret.
+
+1. **Deploy with `varlock-cf`**
+
+    ```diff lang="json" title="package.json" add="varlock-"
+    {
+      "scripts": {
+        "deploy": "varlock-cf deploy"
+      }
+    }
+    ```
+
+    On Workers Builds, set the deploy command to `npx varlock-cf deploy`.
+
+</Steps>
+
 ### Deploying via Cloudflare Workers Builds
 
 If you deploy through [Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/), two pieces of configuration must be set in the dashboard, and neither can be committed to the repo:

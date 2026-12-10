@@ -14,7 +14,7 @@ This is a different setup from a regular Next.js app. [`@varlock/nextjs-integrat
 Check out the [vinext example project](https://github.com/dmno-dev/varlock-examples/tree/main/integrations/vinext) for a working reference.
 
 :::note[Which Cloudflare setup]
-This guide covers vinext's wrangler-based Cloudflare setup (a `wrangler.jsonc` and `@cloudflare/vite-plugin` v1), which `vinext init --platform=cloudflare --legacy-wrangler-cloudflare-init` and `create-vinext-app --legacy-wrangler-cloudflare-init` generate. vinext's newer default, the `cf` CLI with a `cloudflare.config.ts`, builds with this plugin too, but `varlock-wrangler` cannot deploy that output yet.
+This guide covers vinext's wrangler-based Cloudflare setup (a `wrangler.jsonc` and `@cloudflare/vite-plugin` v1), which `vinext init --platform=cloudflare --legacy-wrangler-cloudflare-init` and `create-vinext-app --legacy-wrangler-cloudflare-init` generate. For vinext's newer default, the `cf` CLI with a `cloudflare.config.ts`, see [With the `cf` CLI](#with-the-cf-cli) below.
 :::
 
 ---
@@ -93,6 +93,24 @@ See the [**Cloudflare integration page**](/integrations/cloudflare/) for `varloc
 :::
 
 ---
+
+## With the `cf` CLI
+
+Projects generated without `--legacy-wrangler-cloudflare-init` configure the Worker in `cloudflare.config.ts` and use `@cloudflare/vite-plugin` v2. The Vite config change above is the same. The differences are in the scripts:
+
+```diff lang="json" title="package.json"
+{
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "start": "vite preview",
+-    "deploy": "vinext-cloudflare deploy"
++    "deploy": "vite build && varlock-cf deploy --prebuilt"
+  }
+}
+```
+
+`vinext-cloudflare deploy` runs `cf deploy` itself, so varlock can't pass the env to it. `varlock-cf deploy --prebuilt` deploys the same Build Output (`.cloudflare/output/`), with plain vars from the build and secrets uploaded by varlock. Use at least `cf` 1.0: older scaffolds pin `cf` 0.x, which `varlock-cf` doesn't support. See [Approach 3](/integrations/cloudflare/#approach-3-with-the-cf-cli) on the Cloudflare page for how env reaches the Worker.
 
 ## Accessing env vars
 

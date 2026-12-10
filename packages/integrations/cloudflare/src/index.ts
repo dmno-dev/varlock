@@ -1,15 +1,17 @@
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
-  existsSync, readdirSync, unlinkSync,
+  existsSync, readFileSync, readdirSync, unlinkSync,
 } from 'node:fs';
 import {
-  varlockVitePlugin, varlockLoadedEnv, varlockLastError, buildErrorPageHtml,
+  varlockVitePlugin, varlockLoadedEnv, varlockLastError, buildErrorPageHtml, ensureVarlockEnvFresh,
 } from '@varlock/vite-integration';
 import { cloudflare, type PluginConfig, type WorkerConfig } from '@cloudflare/vite-plugin';
 import { CLOUDFLARE_SSR_ENTRY_CODE, disableWranglerDotEnvAutoload, logVarlockEnvInjectionNotice } from './shared-ssr-entry-code';
 import { formatEnvLine } from './format-env-line';
 import { encryptEnvBlobSync, generateEncryptionKeyHex } from 'varlock/encrypt-env';
 import { serveFifoOrFile } from './serve-fifo-or-file';
+import { CF_SECRET_MAX_BYTES, chunkString } from './cli-env';
 
 /** Name exposed by `@cloudflare/vite-plugin`'s main plugin object. */
 const CLOUDFLARE_PLUGIN_NAME = 'vite-plugin-cloudflare';
@@ -18,7 +20,6 @@ const CLOUDFLARE_PLUGIN_NAME = 'vite-plugin-cloudflare';
 
 // --- helpers for preview FIFO env injection --------------------------------
 
-const CF_SECRET_MAX_BYTES = 5120;
 
 /**
  * Finds the `.dev.vars` paths next to each built `wrangler.json` in the build output.
@@ -107,24 +108,6 @@ function cleanupFile(filePath: string) {
   }
 }
 
-function chunkString(str: string, maxBytes: number): Array<string> {
-  const chunks: Array<string> = [];
-  let current = '';
-  let currentBytes = 0;
-  for (const char of str) {
-    const charBytes = Buffer.byteLength(char);
-    if (currentBytes + charBytes > maxBytes && current) {
-      chunks.push(current);
-      current = '';
-      currentBytes = 0;
-    }
-    current += char;
-    currentBytes += charBytes;
-  }
-  if (current) chunks.push(current);
-  return chunks;
-}
-
 function formatDevVarsContent(
   graph: { config: Record<string, { value: unknown }> },
   serializedGraph: string,
@@ -162,6 +145,129 @@ function formatDevVarsContent(
   return lines.join('\n');
 }
 
+// --- @cloudflare/vite-plugin v2 support -------------------------------------
+
+/**
+ * Major version of the `@cloudflare/vite-plugin` this module imports, or undefined if it
+ * can't be determined. v2 reads `cloudflare.config.ts` (the `cf` CLI's config) and has a
+ * different `config` customizer contract than v1.
+ */
+function cloudflarePluginMajorVersion(): number | undefined {
+  try {
+    let dir = path.dirname(fileURLToPath(import.meta.resolve('@cloudflare/vite-plugin')));
+    while (dir !== path.dirname(dir)) {
+      const pkgPath = path.join(dir, 'package.json');
+      if (existsSync(pkgPath)) {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: string, version?: string };
+        if (pkg.name === '@cloudflare/vite-plugin') return parseInt(pkg.version ?? '', 10) || undefined;
+      }
+      dir = path.dirname(dir);
+    }
+  } catch {
+    // fall through
+  }
+  return undefined;
+}
+
+function isCloudflarePluginV2() {
+  const major = cloudflarePluginMajorVersion();
+  if (major !== undefined) return major >= 2;
+  return ['ts', 'mts', 'js', 'mjs'].some((ext) => existsSync(path.resolve(`cloudflare.config.${ext}`)));
+}
+
+/** A binding in a v2 (`cloudflare.config.ts`) worker's `env`, in its parsed form. */
+type V2Binding = { type: string, [key: string]: unknown };
+type V2WorkerConfig = { env?: Record<string, V2Binding>, [key: string]: unknown };
+
+/** Binding types varlock may replace. Anything else (KV, D1, ...) with the same name is left alone. */
+const V2_REPLACEABLE_BINDING_TYPES = ['text', 'json', 'secret'];
+
+/**
+ * Adds varlock's env to a v2 worker config.
+ *
+ * - dev: every resolved value becomes a plain-text binding, plus the `__VARLOCK_ENV` blob,
+ *   so the worker gets them directly from miniflare (nothing is read from .env files).
+ * - build: non-sensitive values become plain-text bindings, so they are recorded in the
+ *   Build Output and deploy as vars. Sensitive values and the blob are only declared as
+ *   secrets (names, never values); `varlock-cf deploy` supplies them via `--secrets-file`,
+ *   and `vite preview` reads them from `process.env`.
+ */
+function injectVarlockEnvV2(worker: V2WorkerConfig, isDev: boolean): V2WorkerConfig {
+  const env: Record<string, V2Binding> = { ...worker.env };
+  const setBinding = (key: string, binding: V2Binding) => {
+    const existing = env[key];
+    if (existing && !V2_REPLACEABLE_BINDING_TYPES.includes(existing.type)) {
+      // eslint-disable-next-line no-console
+      console.warn(`[varlock] not overriding the "${key}" ${existing.type} binding with varlock's value of the same name`);
+      return;
+    }
+    env[key] = binding;
+  };
+
+  const serializedGraph = process.env.__VARLOCK_ENV;
+  if (varlockLoadedEnv && !varlockLoadedEnv.errors) {
+    for (const key in varlockLoadedEnv.config) {
+      const { value, isSensitive } = varlockLoadedEnv.config[key] as { value: unknown, isSensitive?: boolean };
+      if (value === undefined) continue;
+      if (isDev || !isSensitive) {
+        setBinding(key, { type: 'text', value: typeof value === 'string' ? value : JSON.stringify(value) });
+      } else {
+        setBinding(key, { type: 'secret' });
+      }
+    }
+  }
+  if (isDev) {
+    if (serializedGraph) setBinding('__VARLOCK_ENV', { type: 'text', value: serializedGraph });
+  } else {
+    setBinding('__VARLOCK_ENV', { type: 'secret' });
+  }
+  return { ...worker, env };
+}
+
+type V2PluginOptions = {
+  config?: (loadedConfig: { worker?: V2WorkerConfig, [key: string]: unknown }) => { worker?: V2WorkerConfig },
+  auxiliaryWorkers?: Array<{
+    config: V2WorkerConfig | ((options: { entryWorkerConfig: V2WorkerConfig }) => V2WorkerConfig),
+    [key: string]: unknown,
+  }>,
+  [key: string]: unknown,
+};
+
+/**
+ * Wraps v2's customizers (the top-level `config`, and each auxiliary worker's) so every
+ * worker gets varlock's env: the SSR entry code injected into each worker environment
+ * needs `__VARLOCK_ENV`.
+ */
+function buildV2PluginOptions(options: V2PluginOptions | undefined, isDev: () => boolean): V2PluginOptions {
+  const userConfig = options?.config;
+  return {
+    ...options,
+    config: (loadedConfig) => {
+      const customized = userConfig ? userConfig(loadedConfig) : loadedConfig;
+      if (!customized?.worker) return customized;
+      return { ...customized, worker: injectVarlockEnvV2(customized.worker, isDev()) };
+    },
+    ...options?.auxiliaryWorkers && {
+      auxiliaryWorkers: options.auxiliaryWorkers.map((auxWorker) => {
+        const auxConfig = auxWorker.config;
+        return {
+          ...auxWorker,
+          // always a function, so the dev/build mode is read when the plugin resolves it
+          config: (opts: { entryWorkerConfig: V2WorkerConfig }) => injectVarlockEnvV2(
+            typeof auxConfig === 'function' ? auxConfig(opts) : auxConfig,
+            isDev(),
+          ),
+        };
+      }),
+    },
+  };
+}
+
+/** `.dev.vars` files v2 would read instead of (not merged with) every other local env source. */
+function devVarsGuardPathsV2(envDir: string, mode: string) {
+  return [path.join(envDir, `.dev.vars.${mode}`), path.join(envDir, '.dev.vars')];
+}
+
 // --- main plugin -----------------------------------------------------------
 
 /**
@@ -193,7 +299,7 @@ export function varlockCloudflareVitePlugin(
    * All options from the original Cloudflare Vite plugin are supported.
    * @see https://developers.cloudflare.com/workers/vite-plugin/reference/api/
    */
-  cloudflareOptions?: PluginConfig,
+  cloudflareOptions?: Parameters<typeof cloudflare>[0],
   // Return Array<any> instead of Array<Plugin> to avoid symlink type conflicts.
   // When this package is symlinked for local dev, TypeScript resolves `vite`'s
   // Plugin type from this package's node_modules — a different copy than the
@@ -203,6 +309,10 @@ export function varlockCloudflareVitePlugin(
   // Opt out of wrangler's redundant `.env`/`.dev.vars` auto-loading before the
   // CF plugin resolves its config — varlock injects the resolved env itself.
   disableWranglerDotEnvAutoload();
+
+  // v2 (cloudflare.config.ts, used by the `cf` CLI) and v1 (wrangler config) take different
+  // worker config customizers, and v2 only binds env entries the config declares
+  const isV2 = isCloudflarePluginV2();
 
   // --- conflict guard ---------------------------------------------------
   // Error loudly if the user added `@cloudflare/vite-plugin` themselves.
@@ -230,8 +340,16 @@ export function varlockCloudflareVitePlugin(
       // and the Cloudflare plugin resolves its own worker configs from that final
       // value. Checking earlier could inspect a directory nobody ends up using.
       const { root, mode } = config;
-      const cloudflareEnvVars = await loadCloudflareEnvVars(mode, root);
-      for (const devVarsPath of devVarsGuardPaths(root, cloudflareOptions, cloudflareEnvVars)) {
+      let guardPaths: Array<string>;
+      if (!isV2) {
+        guardPaths = devVarsGuardPaths(root, cloudflareOptions, await loadCloudflareEnvVars(mode, root));
+      } else if (config.envDir === false) {
+        guardPaths = [];
+      } else {
+        // v2 reads `.dev.vars` from the env dir, instead of every other local source
+        guardPaths = devVarsGuardPathsV2(config.envDir || root, mode);
+      }
+      for (const devVarsPath of guardPaths) {
         if (!existsSync(devVarsPath)) continue;
         throw new Error(
           `[varlock] A .dev.vars file was found at ${path.relative(root, devVarsPath) || '.dev.vars'}, `
@@ -250,6 +368,25 @@ export function varlockCloudflareVitePlugin(
     enforce: 'pre',
     config(config, env) {
       isDevMode = env.command === 'serve';
+
+      // On a dev restart (e.g. an .env edit), the Cloudflare plugin resolves its worker
+      // config, and calls our customizer, before the varlock plugin's own `config` hook
+      // reloads the env. Reload it here first, or native `env.X` keeps the old values.
+      if (isDevMode && !env.isPreview) ensureVarlockEnvFresh();
+
+      // v2 preview binds what the Build Output declares, reading secret values from local
+      // env files and process.env (copied when the Cloudflare plugin resolves its config,
+      // right after this hook). The build declared varlock's sensitive keys and the
+      // `__VARLOCK_ENV` blob as secrets, so supply their values in memory here.
+      if (isV2 && env.isPreview && varlockLoadedEnv && !varlockLoadedEnv.errors) {
+        logVarlockEnvInjectionNotice();
+        for (const key in varlockLoadedEnv.config) {
+          const { value, isSensitive } = varlockLoadedEnv.config[key] as { value: unknown, isSensitive?: boolean };
+          if (value === undefined || !isSensitive) continue;
+          process.env[key] = typeof value === 'string' ? value : JSON.stringify(value);
+        }
+        // process.env.__VARLOCK_ENV is already set by the varlock vite plugin
+      }
     },
   };
 
@@ -335,16 +472,18 @@ export function varlockCloudflareVitePlugin(
     },
   });
 
-  const cloudflarePlugin = cloudflare({
-    ...cloudflareOptions,
-    config: wrapWorkerConfig(cloudflareOptions?.config),
-    ...cloudflareOptions?.auxiliaryWorkers && {
-      auxiliaryWorkers: cloudflareOptions.auxiliaryWorkers.map((auxWorker) => ({
-        ...auxWorker,
-        config: wrapWorkerConfig('config' in auxWorker ? auxWorker.config : undefined),
-      })),
-    },
-  });
+  const cloudflarePlugin = isV2
+    ? cloudflare(buildV2PluginOptions(cloudflareOptions as any, () => isDevMode) as any)
+    : cloudflare({
+      ...cloudflareOptions,
+      config: wrapWorkerConfig(cloudflareOptions?.config),
+      ...cloudflareOptions?.auxiliaryWorkers && {
+        auxiliaryWorkers: cloudflareOptions.auxiliaryWorkers.map((auxWorker) => ({
+          ...auxWorker,
+          config: wrapWorkerConfig('config' in auxWorker ? auxWorker.config : undefined),
+        })),
+      },
+    });
 
   // --- preview env injector -----------------------------------------------
   // During `vite preview`, the CF plugin reads `.dev.vars` from the build
