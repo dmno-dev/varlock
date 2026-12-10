@@ -207,6 +207,18 @@ export type ProxyResolutionView = Record<
 >;
 
 /** container of the overall graph and current resolution attempt / values */
+const SENSITIVE_VALUE_INSIDE_MESSAGE_PREFIX = 'Value contains the sensitive value of ';
+
+/** whether a string is a URL with a non-empty password in its userinfo */
+function urlHasPassword(val: string): boolean {
+  if (!val.includes('://') || !val.includes('@')) return false;
+  try {
+    return new URL(val.trim()).password !== '';
+  } catch {
+    return false;
+  }
+}
+
 export class EnvGraph {
   // TODO: not sure if this should be the graph of _everything_ in a workspace/project
   // or just the files that are relevant to the current resolution attempt
@@ -1027,6 +1039,7 @@ export class EnvGraph {
     });
     await deferred;
     this.checkForSensitiveValuesInsideNonSensitiveOnes();
+    this.checkForCredentialsInNonSensitiveUrls();
     this.scrubSensitiveValuesFromErrors();
   }
 
@@ -1085,6 +1098,37 @@ export class EnvGraph {
   }
 
   /**
+   * A non-sensitive value that is a URL with a password in it (`postgres://user:pass@host`).
+   *
+   * Sensitivity is whatever the schema declares, so this only warns: the value is still
+   * treated as public. It catches a credential that was pasted into a public URL setting,
+   * which would otherwise be printed in logs and diagnostics and bundled into client code.
+   * A username alone (`ssh://git@github.com`) is not flagged. The message never includes
+   * the value itself.
+   */
+  private checkForCredentialsInNonSensitiveUrls() {
+    const message = 'Value is a URL containing a password, but this item is not sensitive';
+    for (const itemKey in this.configSchema) {
+      const item = this.configSchema[itemKey];
+      if (item.isSensitive || item.isBuiltin) continue;
+      const hasPassword = collectLeaves(item.resolvedValue).redactable.some(urlHasPassword);
+      if (!hasPassword) continue;
+      // resolveEnvValues may run more than once, so do not re-add. Also skip when the
+      // password is a known sensitive value: that warning already names the item it came from
+      if (item.validationErrors?.some((e) => (
+        e.message === message || e.message.startsWith(SENSITIVE_VALUE_INSIDE_MESSAGE_PREFIX)
+      ))) continue;
+      item.validationErrors = [
+        ...(item.validationErrors ?? []),
+        new ValidationError(message, {
+          severity: 'warning',
+          tip: 'Its value, including the password, is exposed in logs, generated types, and client bundles.\nIf the credential belongs here, mark this item `@sensitive`. Otherwise remove it from the URL, or move it to its own sensitive item and reference it.',
+        }),
+      ];
+    }
+  }
+
+  /**
    * A sensitive value that also appears inside a non-sensitive one, reported on the
    * public item since marking it sensitive is usually the fix.
    *
@@ -1132,7 +1176,7 @@ export class EnvGraph {
         const isRealSecret = matches.some(
           ({ key, str }) => key === sensitiveKey && str.length >= SHORT_SENSITIVE_VALUE_LENGTH,
         );
-        const message = `Value contains the sensitive value of ${sensitiveKey}`;
+        const message = `${SENSITIVE_VALUE_INSIDE_MESSAGE_PREFIX}${sensitiveKey}`;
         // resolveEnvValues may run more than once (e.g. filtered resolution then a full
         // pass), and items are only reset on an explicit reset - so do not re-add
         if (item.validationErrors?.some((e) => e.message === message)) continue;

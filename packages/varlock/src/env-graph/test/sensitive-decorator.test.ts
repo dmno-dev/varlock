@@ -861,6 +861,53 @@ describe('per-item @sensitive={preventLeaks=false}', () => {
     expect(g.configSchema.UNRELATED.validationState).toBe('valid');
   });
 
+  // sensitivity is what the schema declares, so a password in a public URL only warns
+  test('a non-sensitive URL containing a password warns', async () => {
+    const g = await loadSchema(outdent`
+      # @defaultRequired=false
+      # ---
+      # @public @type=url(allowedProtocols=[https], matches=regex("^https://example[.]test(/[^?#]*)?$"))
+      PUBLIC_URL=https://demo:fixture-token@example.test/web
+
+      # @public
+      DATABASE_URL=postgres://user:hunter2hunter2@host/db
+
+      # @public
+      USERNAME_ONLY=ssh://git@github.com/org/repo
+
+      # @public
+      NO_CREDS=https://example.test/a@b
+
+      # @sensitive
+      SECRET_URL=postgres://admin:an0th3rs3cr3t@other/db
+    `);
+    const message = 'Value is a URL containing a password, but this item is not sensitive';
+    // still rejected by its own schema, with the warning on top - and the message never
+    // includes the credential
+    expect(g.configSchema.PUBLIC_URL.isSensitive).toBe(false);
+    expect(g.configSchema.PUBLIC_URL.validationState).toBe('error');
+    expect(g.configSchema.PUBLIC_URL.errors.map((e) => e.message)).toContain(message);
+    expect(g.configSchema.PUBLIC_URL.errors.every((e) => !e.message.includes('fixture-token'))).toBe(true);
+    expect(g.configSchema.DATABASE_URL.errors.map((e) => e.message)).toEqual([message]);
+    expect(g.configSchema.DATABASE_URL.validationState).toBe('warn');
+    expect(g.configSchema.USERNAME_ONLY.validationState).toBe('valid');
+    expect(g.configSchema.NO_CREDS.validationState).toBe('valid');
+    expect(g.configSchema.SECRET_URL.validationState).toBe('valid');
+  });
+
+  test('a password from a sensitive item only reports the sensitive-value warning', async () => {
+    const g = await loadSchema(outdent`
+      # @defaultRequired=false
+      # ---
+      # @sensitive
+      DB_PASSWORD=sup3rs3cretp4ssw0rd
+
+      # @public
+      DATABASE_URL=postgres://user:\${DB_PASSWORD}@host/db
+    `);
+    expect(g.configSchema.DATABASE_URL.errors.map((e) => e.message)).toEqual(['Value contains the sensitive value of DB_PASSWORD']);
+  });
+
   // a short sensitive value inside a public one is more collision than leak, but that
   // collision is confirmed rather than hypothetical - redaction really will rewrite the
   // public value - so it warns even though `allowShortValue` silenced the generic warning

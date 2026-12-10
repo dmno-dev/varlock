@@ -192,6 +192,17 @@ describe('url data type', () => {
       };
     }
 
+    // these fixtures are not sensitive, so a password in the URL adds its own warning,
+    // separate from the url type's checks
+    const PASSWORD_IN_URL_WARNING = 'Value is a URL containing a password, but this item is not sensitive';
+    function expectAccepted(result: Awaited<ReturnType<typeof checkUrl>>, value: string) {
+      if (new URL(value).password) {
+        expect(result.messages).toEqual([PASSWORD_IN_URL_WARNING]);
+      } else {
+        expect(result).toMatchObject({ state: 'valid' });
+      }
+    }
+
     it.each([
       'https://example.com',
       'https://example.com.',
@@ -202,7 +213,7 @@ describe('url data type', () => {
       'https://例え.jp',
       'https://user:pass@example.com',
     ])('accepts %s', async (value) => {
-      expect(await checkUrl(value)).toMatchObject({ state: 'valid' });
+      expectAccepted(await checkUrl(value), value);
     });
 
     it.each([
@@ -210,7 +221,7 @@ describe('url data type', () => {
       'postgresql://%2Fvar%2Frun%2Fpostgresql/mydb',
       'redis://:password@localhost:6379/0',
     ])('accepts %s with an explicit protocol list', async (value) => {
-      expect(await checkUrl(value, '(allowedProtocols="*")')).toMatchObject({ state: 'valid' });
+      expectAccepted(await checkUrl(value, '(allowedProtocols="*")'), value);
     });
 
     it('warns on a non-http protocol when allowedProtocols is not set', async () => {
