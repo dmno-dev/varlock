@@ -1293,6 +1293,8 @@ const ArrayDataType = createEnvGraphDataType((settings?: ArrayDataTypeSettings) 
         try {
           const result = element.coerce(arr[i]);
           if (result instanceof Error) throw result;
+          // an element that coerces to missing (e.g. whitespace-only) is not a valid element
+          if (result === undefined) throw new CoercionError('Value is empty');
           coerced.push(result);
         } catch (err) {
           elementErrors.push(`[${i}] ${(err as Error).message}`);
@@ -1424,6 +1426,8 @@ const RecordDataType = createEnvGraphDataType((settings?: RecordDataTypeSettings
         try {
           const result = valuesType.coerce(value);
           if (result instanceof Error) throw result;
+          // a value that coerces to missing (e.g. whitespace-only) would be dropped on serialization
+          if (result === undefined) throw new CoercionError('Value is empty');
           coerced[key] = result;
         } catch (err) {
           valueErrors.push(`"${key}" ${(err as Error).message}`);
@@ -1462,6 +1466,12 @@ const RecordDataType = createEnvGraphDataType((settings?: RecordDataTypeSettings
           try {
             const coercedKey = keysType.coerce(key);
             if (coercedKey instanceof Error) throw coercedKey;
+            if (coercedKey === undefined) throw new ValidationError('Key is empty');
+            // keys are stored as written, so a key that coercion would change (trimmed,
+            // case-converted) would pass validation but not match lookups by the valid key
+            if (_.isString(coercedKey) && coercedKey !== key) {
+              throw new ValidationError(`Key must be written exactly as "${coercedKey}"`);
+            }
             keyErrors = await runNestedValidate(keysType, coercedKey);
           } catch (err) {
             keyErrors = [err instanceof ValidationError ? err : new ValidationError((err as Error).message)];

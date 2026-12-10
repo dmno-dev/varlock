@@ -2042,6 +2042,29 @@ describe('record data type', () => {
       expect(g.configSchema.ITEM.isValid).toBe(false);
       expect(g.configSchema.ITEM.validationErrors?.[0]?.message).toContain('"UPPER"');
     });
+
+    // keys are delivered as written, so a key that only matches after coercion would
+    // pass validation but miss a lookup by the valid key
+    it.each([
+      ['enum(us, eu)', ' us ', 'written exactly as "us"'],
+      ['string(toLowerCase=true)', 'US', 'written exactly as "us"'],
+      ['enum(us, eu)', ' ', 'Key is empty'],
+    ])('rejects keys that coercion would change (keyType=%s, key %j)', async (keyType, key, expected) => {
+      const g = await loadAndResolve(outdent`
+        # @type=record(string, keyType=${keyType})
+        ITEM=
+      `, { overrideValues: { ITEM: JSON.stringify({ [key]: 'value' }) } });
+      expect(g.configSchema.ITEM.isValid).toBe(false);
+      expect(g.configSchema.ITEM.validationErrors?.[0]?.message).toContain(expected);
+    });
+
+    it('accepts numeric enum keys', async () => {
+      const g = await loadAndResolve(outdent`
+        # @type=record(string, keyType=enum(1, 2))
+        ITEM=
+      `, { overrideValues: { ITEM: '{"1":"a"}' } });
+      expect(g.configSchema.ITEM.isValid).toBe(true);
+    });
   });
 
   describe('record options', () => {
@@ -2739,6 +2762,20 @@ describe('whitespace trimming', () => {
     `, { overrideValues: { ITEM: ' \n' } });
     expect(g.configSchema.ITEM.isValid).toBe(false);
     expect(g.configSchema.ITEM.validationErrors?.[0]?.constructor.name).toBe('EmptyRequiredValueError');
+  });
+
+  it.each([
+    ['array(number)', '[" "]'],
+    ['array(string(trim=true))', '["a", " "]'],
+    ['record(number)', '{"a":" "}'],
+    ['record(url)', '{"a":"\\n"}'],
+  ])('rejects a nested value that trims to empty (@type=%s, %s)', async (type, raw) => {
+    const g = await loadAndResolve(outdent`
+      # @type=${type}
+      ITEM=
+    `, { overrideValues: { ITEM: raw } });
+    expect(g.configSchema.ITEM.isValid).toBe(false);
+    expect(g.configSchema.ITEM.errors[0]?.message).toContain('Value is empty');
   });
 
   describe('string trim option', () => {
