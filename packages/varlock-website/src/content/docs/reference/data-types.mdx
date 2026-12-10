@@ -75,6 +75,17 @@ ITEM="123.45"
 The internal coercion/validation process looks like:<br/>
 `"123.45"` -> `123.45` -> `123` -> ❌ invalid (greater than max)
 
+#### Whitespace
+
+Values from secret managers, command output, or pasted CI variables often pick up a stray trailing newline or spaces. Every built-in type except `string` removes leading and trailing whitespace during coercion, before validation, so the value your app receives is the trimmed one. A value that is only whitespace counts as empty, so [`@required`](/reference/item-decorators/#required) reports it as missing.
+
+`string` keeps whitespace by default, since it can be meaningful (for example in a PEM key). Add `trim=true` to remove it:
+
+```env-spec
+# @type=string(trim=true)
+API_KEY=exec(`cat ./api-key.txt`)
+```
+
 
 
 ### Default behavior
@@ -115,6 +126,7 @@ These are the built-in data types. [Plugins](/guides/plugins/) may register addi
 - `startsWith` (string): Required starting substring
 - `endsWith` (string): Required ending substring
 - `matches` (RegExp): Regular expression the value must match, as a [`regex()`](/reference/functions#regex) call
+- `trim` (boolean): Remove leading and trailing whitespace (including newlines). Applied before the other options, and a value that is only whitespace counts as empty. See [whitespace](#whitespace)
 - `toUpperCase` (boolean): Convert to uppercase
 - `toLowerCase` (boolean): Convert to lowercase
 - `allowEmpty` (boolean): has no effect at load time. Empty values skip data type validation entirely, so use [`@required`](/reference/item-decorators/#required)/[`@optional`](/reference/item-decorators/#optional) to control whether an empty value is an error. The [VS Code extension](/env-spec/vs-code-ext/) does still flag an explicit `ITEM=""` as empty unless `allowEmpty=true` is set
@@ -167,7 +179,7 @@ Checks for an absolute URL written as `scheme://...`, using `http` or `https` un
 
 `new URL()` alone accepts any `word:rest` string (so an SSH key fingerprint like `SHA256:nThbg6...` parses as a URL with a `sha256:` scheme) and silently repairs malformed input, so varlock also flags a value that:
 - does not start with `scheme://` (`mailto:` and `data:` URLs are not accepted)
-- contains whitespace or control characters anywhere, including leading or trailing
+- contains whitespace or control characters (leading and trailing whitespace is [trimmed](#whitespace) first)
 - has no host, unless `allowNoHost=true`. For `http`, `https`, `ws`, `wss`, and `ftp` a host is always required (`https:///example.com` is flagged)
 - for those same schemes, uses a backslash, a percent-encoded host, IPv4 shorthand like `http://0x7f.1` (write `http://127.0.0.1`), or a hostname with empty labels or labels starting or ending in `-`
 

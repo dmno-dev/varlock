@@ -18,6 +18,7 @@ import {
   getDecoratorOccurrences,
   getTypeInfoFromPrecedingComments,
   isDynamicValue,
+  normalizeStaticValue,
   stripInlineComment,
   unquote,
   type CoreDiagnostic,
@@ -100,8 +101,11 @@ export function validateDocument(document: DiagnosticsDocument) {
     const typeInfo = getTypeInfoFromPrecedingComments(lineDocument, lineNumber);
     if (!typeInfo) continue;
 
-    const errorMessage = validateStaticValue(typeInfo, unquote(rawValue));
-    const warningMessage = errorMessage ? undefined : getStaticValueWarning(typeInfo, unquote(rawValue));
+    const value = normalizeStaticValue(typeInfo, unquote(rawValue));
+    if (value === undefined) continue;
+
+    const errorMessage = validateStaticValue(typeInfo, value);
+    const warningMessage = errorMessage ? undefined : getStaticValueWarning(typeInfo, value);
     const message = errorMessage ?? warningMessage;
     if (!message) continue;
 

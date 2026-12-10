@@ -5,11 +5,21 @@ import {
   createDecoratorDiagnostics,
   getDecoratorOccurrences,
   getTypeInfoFromPrecedingComments,
+  normalizeStaticValue,
   validateStaticValue,
   getStaticValueWarning,
 } from '../src/diagnostics-core';
 
 describe('diagnostics-core', () => {
+  it('trims static values the same way runtime coercion does', () => {
+    const url = { name: 'url', args: [], options: {} };
+    expect(normalizeStaticValue(url, ' https://example.com ')).toBe('https://example.com');
+    expect(normalizeStaticValue(url, '   ')).toBeUndefined();
+    expect(normalizeStaticValue({ name: 'string', args: [], options: {} }, ' abc ')).toBe(' abc ');
+    expect(normalizeStaticValue({ name: 'string', args: [], options: { trim: 'true' } }, ' abc ')).toBe('abc');
+    expect(normalizeStaticValue({ name: 'string', args: [], options: {} }, '')).toBe('');
+  });
+
   it('flags duplicate single-use decorators but not repeatable function decorators', () => {
     const duplicates = createDecoratorDiagnostics([
       ...getDecoratorOccurrences('# @required @required', 0),

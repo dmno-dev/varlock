@@ -316,6 +316,7 @@ export const DATA_TYPES: Array<DataTypeInfo> = [
       { name: 'startsWith', insertText: 'startsWith=${1:prefix-}', documentation: 'Required starting substring.' },
       { name: 'endsWith', insertText: 'endsWith=${1:-suffix}', documentation: 'Required ending substring.' },
       { name: 'matches', insertText: 'matches=${1:regex("^[A-Z0-9_]+$")}', documentation: 'Regular expression the value must match, as a regex() call.' },
+      { name: 'trim', insertText: `trim=${booleanChoiceSnippet()}`, documentation: 'Remove leading and trailing whitespace (including newlines) before other checks.' },
       { name: 'toUpperCase', insertText: `toUpperCase=${booleanChoiceSnippet()}`, documentation: 'Coerce the final value to uppercase.' },
       { name: 'toLowerCase', insertText: `toLowerCase=${booleanChoiceSnippet()}`, documentation: 'Coerce the final value to lowercase.' },
       { name: 'allowEmpty', insertText: `allowEmpty=${booleanChoiceSnippet()}`, documentation: 'Allow empty string values.' },

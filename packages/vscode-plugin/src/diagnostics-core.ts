@@ -679,6 +679,18 @@ function validateEmailValue(value: string, options: TypeInfo['options']) {
   return domains.includes(domain) ? undefined : `Email domain is not in allowed list: ${domains.join(', ')}`;
 }
 
+/**
+ * Mirrors runtime coercion trimming (packages/varlock/src/env-graph/lib/data-types.ts): every
+ * type except `string` drops surrounding whitespace, and `string` does when `trim=true` is set.
+ * Returns undefined for a value that coerces to empty, which the runtime treats as missing.
+ */
+export function normalizeStaticValue(typeInfo: TypeInfo, value: string) {
+  if (typeInfo.name === 'string' && !parseBooleanOption(typeInfo.options.trim)) return value;
+  const trimmed = value.trim();
+  if (trimmed === '' && value !== '') return undefined;
+  return trimmed;
+}
+
 export function validateStaticValue(typeInfo: TypeInfo, value: string) {
   switch (typeInfo.name) {
     case 'string':
