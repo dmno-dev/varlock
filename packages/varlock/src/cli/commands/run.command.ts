@@ -151,7 +151,10 @@ export const commandFn: TypedGunshiCommandFn<typeof commandSpec> = async (ctx) =
     // string-serialized values (composites become separator-joined/JSON strings) since
     // these are injected directly into the child's process.env
     resolvedEnv = envGraph.getResolvedEnvStringObject({ includeInternal, filterKeys });
-    serializedGraph = envGraph.getSerializedGraph({ filterKeys });
+    serializedGraph = envGraph.getSerializedGraph({
+      filterKeys,
+      childEnvStrips: { internal: !includeInternal, filtered: !!filterKeys },
+    });
     // the blob above never carries @internal items, but --include-internal still injects
     // them as vars, so their sensitive values must be in the redaction map too
     if (includeInternal) {

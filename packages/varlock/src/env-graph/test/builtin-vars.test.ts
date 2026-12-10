@@ -496,6 +496,7 @@ describe('VARLOCK_* builtin variables', () => {
       processEnv: Record<string, string>,
       overrideValues: Record<string, string> = {},
       filterKeys?: Set<string>,
+      childEnvStrips?: { internal?: boolean, filtered?: boolean },
     ) {
       const g = new EnvGraph();
       g.processEnvOverride = processEnv;
@@ -503,7 +504,10 @@ describe('VARLOCK_* builtin variables', () => {
       await g.setRootDataSource(new DotEnvFileDataSource('.env.schema', { overrideContents: envFile }));
       await g.finishLoad();
       await g.resolveEnvValues();
-      return g.getSerializedGraph(filterKeys ? { filterKeys } : undefined);
+      return g.getSerializedGraph({
+        ...(filterKeys ? { filterKeys } : {}),
+        ...(childEnvStrips ? { childEnvStrips } : {}),
+      });
     }
 
     test('records hashed env-derived builtins resolved via builtin resolvers', async () => {
@@ -582,6 +586,107 @@ describe('VARLOCK_* builtin variables', () => {
     test('omits builtinInputs when no builtins are referenced', async () => {
       const blob = await serializeSchema('FOO=bar', { CI: 'true' });
       expect(blob.builtinInputs).toBeUndefined();
+    });
+
+    test('computes builtinInputs against post-stripping ambient env only when caller strips keys from child env', async () => {
+      const { hashBuiltinDriftValue } = await import('../../lib/builtin-env-values');
+
+      const internalNodeEnvSchema = outdent`
+        # @internal
+        NODE_ENV=
+        APP_ENV=$VARLOCK_ENV
+      `;
+
+      // Default (e.g. `varlock load --format json-full` used by auto-load or
+      // `varlock run --include-internal` where @internal keys stay in process.env):
+      // keeps the raw `test` snapshot so a child unsetting NODE_ENV still drifts.
+      const unstrippedBlob = await serializeSchema(
+        internalNodeEnvSchema,
+        { NODE_ENV: 'test', CI: 'false' },
+        { NODE_ENV: 'test' },
+      );
+      expect(unstrippedBlob.builtinInputs).toEqual({
+        VARLOCK_ENV: hashBuiltinDriftValue('test'),
+      });
+
+      // When the caller strips @internal keys (`varlock run`), the child's
+      // post-stripping baseline for VARLOCK_ENV is `development` even though
+      // the parent resolved APP_ENV=test.
+      const internalNodeEnvBlob = await serializeSchema(
+        internalNodeEnvSchema,
+        { NODE_ENV: 'test', CI: 'false' },
+        { NODE_ENV: 'test' },
+        undefined,
+        { internal: true },
+      );
+      expect(internalNodeEnvBlob.config.APP_ENV.value).toBe('test');
+      expect(internalNodeEnvBlob.config).not.toHaveProperty('NODE_ENV');
+      expect(internalNodeEnvBlob.internalKeys).toEqual(['NODE_ENV']);
+      expect(internalNodeEnvBlob.builtinInputs).toEqual({
+        VARLOCK_ENV: hashBuiltinDriftValue('development'),
+      });
+
+      // @internal CI=false overriding GITHUB_ACTIONS=true: parent resolves CI_MODE=false,
+      // while the child inherits GITHUB_ACTIONS=true without CI (baseline isCI=true).
+      const internalCiOverrideBlob = await serializeSchema(
+        outdent`
+          # @internal
+          CI=
+          CI_MODE=$VARLOCK_IS_CI
+        `,
+        { CI: 'false', GITHUB_ACTIONS: 'true' },
+        { CI: 'false' },
+        undefined,
+        { internal: true },
+      );
+      expect(internalCiOverrideBlob.config.VARLOCK_IS_CI.value).toBe(false);
+      expect(internalCiOverrideBlob.config.CI_MODE.value).toBe('false');
+      expect(internalCiOverrideBlob.internalKeys).toEqual(['CI']);
+      expect(internalCiOverrideBlob.builtinInputs).toEqual({
+        VARLOCK_IS_CI: hashBuiltinDriftValue(true),
+      });
+
+      // Under --filter, a stripped builtin input (NODE_ENV) that affected VARLOCK_ENV
+      // is tracked in internalKeys without leaking unrelated @internal keys.
+      const filteredBlob = await serializeSchema(
+        outdent`
+          # @internal
+          UNUSED_SECRET=top-secret
+          # @internal
+          NODE_ENV=
+          APP_ENV=$VARLOCK_ENV
+        `,
+        { UNUSED_SECRET: 'top-secret', NODE_ENV: 'test', CI: 'false' },
+        { UNUSED_SECRET: 'top-secret', NODE_ENV: 'test' },
+        new Set(['APP_ENV']),
+        { internal: true, filtered: true },
+      );
+      expect(filteredBlob.config.APP_ENV.value).toBe('test');
+      expect(filteredBlob.internalKeys).toEqual(['NODE_ENV']);
+      expect(filteredBlob.builtinInputs).toEqual({
+        VARLOCK_ENV: hashBuiltinDriftValue('development'),
+      });
+      expect(JSON.stringify(filteredBlob)).not.toContain('UNUSED_SECRET');
+
+      // Non-@internal NODE_ENV excluded solely by --filter (including with --include-internal)
+      // is also stripped from child env and attributed to internalKeys so setting
+      // NODE_ENV=production in a child triggers drift.
+      const filteredNonInternalBlob = await serializeSchema(
+        outdent`
+          NODE_ENV=
+          APP_ENV=$VARLOCK_ENV
+        `,
+        { NODE_ENV: 'test', CI: 'false' },
+        { NODE_ENV: 'test' },
+        new Set(['APP_ENV']),
+        { internal: false, filtered: true },
+      );
+      expect(filteredNonInternalBlob.config.APP_ENV.value).toBe('test');
+      expect(filteredNonInternalBlob.config).not.toHaveProperty('NODE_ENV');
+      expect(filteredNonInternalBlob.internalKeys).toEqual(['NODE_ENV']);
+      expect(filteredNonInternalBlob.builtinInputs).toEqual({
+        VARLOCK_ENV: hashBuiltinDriftValue('development'),
+      });
     });
   });
 });

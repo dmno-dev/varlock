@@ -346,8 +346,20 @@ describe('auto-load reuse of injected env blob', () => {
         'TEST_PORT',
         'SERVICE_URL',
         'CI_MODE',
+        'APP_ENV',
+        'NODE_ENV',
+        'VITEST',
+        'VITEST_POOL_ID',
+        'JEST_WORKER_ID',
+        'VARLOCK_ENV',
         'VARLOCK_IS_CI',
         'GITHUB_ACTIONS',
+        'GITHUB_REF',
+        'GITHUB_HEAD_REF',
+        'VERCEL',
+        'VERCEL_ENV',
+        'NETLIFY',
+        'CONTEXT',
         'CONTINUOUS_INTEGRATION',
         'BUILD_ID',
         'BUILD_NUMBER',
@@ -521,6 +533,169 @@ CI_MODE=$VARLOCK_IS_CI
         expect(nestedCiOut).not.toContain(REUSED_MSG);
         expect(nestedCi.stdout).toContain('SERVICE_URL=http://localhost:7000 CI_MODE=true');
       });
+    });
+
+    test('deliberately stripped @internal builtin input (NODE_ENV) reuses when unchanged and drifts when changed in child', () => {
+      const internalNodeEnvSchema = `# @defaultSensitive=false
+# ---
+# @internal @optional
+NODE_ENV=
+APP_ENV=$VARLOCK_ENV
+`;
+      const dir = fs.mkdtempSync(join(SCENARIO_DIR, '.tmp-drift-internal-builtin-'));
+      try {
+        fs.writeFileSync(join(dir, '.env.schema'), internalNodeEnvSchema);
+        fs.writeFileSync(join(dir, 'check-env.mjs'), [
+          "if ('SET_NODE_ENV' in process.env) process.env.NODE_ENV = process.env.SET_NODE_ENV;",
+          "if (process.env.UNSET_NODE_ENV === '1') delete process.env.NODE_ENV;",
+          "if ('SET_CI' in process.env) process.env.CI = process.env.SET_CI;",
+          "await import('varlock/auto-load');",
+          "console.log('APP_ENV=' + process.env.APP_ENV + ' HAS_NODE_ENV=' + ('NODE_ENV' in process.env));",
+        ].join('\n'));
+
+        const runCheck = (
+          extraEnv: Record<string, string>,
+          runArgs: Array<string> = [],
+          prefixArgs: Array<string> = [],
+        ) => {
+          const result = spawnSync(
+            process.execPath,
+            [VARLOCK_CLI, 'run', ...runArgs, '--', ...prefixArgs, process.execPath, 'check-env.mjs'],
+            { cwd: dir, env: buildCleanEnv(extraEnv), encoding: 'utf-8' },
+          );
+          return {
+            exitCode: result.status ?? 1,
+            output: (result.stdout ?? '') + (result.stderr ?? ''),
+          };
+        };
+
+        // 1. Unchanged child (`--inject all` and `--inject blob`): varlock run stripped
+        // @internal NODE_ENV, so child reuses the blob instead of falsely drifting.
+        const unchanged = runCheck({ NODE_ENV: 'test', CI: 'false' });
+        expect(unchanged.exitCode).toBe(0);
+        expect(unchanged.output).toContain(REUSED_MSG);
+        expect(unchanged.output).toContain('APP_ENV=test HAS_NODE_ENV=false');
+
+        const unchangedBlobOnly = runCheck({ NODE_ENV: 'test', CI: 'false' }, ['--inject', 'blob']);
+        expect(unchangedBlobOnly.exitCode).toBe(0);
+        expect(unchangedBlobOnly.output).toContain(REUSED_MSG);
+        expect(unchangedBlobOnly.output).toContain('APP_ENV=test HAS_NODE_ENV=false');
+
+        // 2. Nested `varlock run` also reuses and preserves APP_ENV=test.
+        const nested = runCheck({ NODE_ENV: 'test', CI: 'false' }, [], [process.execPath, VARLOCK_CLI, 'run', '--']);
+        expect(nested.exitCode).toBe(0);
+        expect(nested.output).toContain(REUSED_MSG);
+        expect(nested.output).toContain('APP_ENV=test HAS_NODE_ENV=false');
+
+        // 3. Child setting NODE_ENV=production, NODE_ENV='', or NODE_ENV=test drifts via internalKeys.
+        const childSetsNodeEnv = runCheck({ NODE_ENV: 'test', CI: 'false', SET_NODE_ENV: 'production' });
+        expect(childSetsNodeEnv.exitCode).toBe(0);
+        expect(childSetsNodeEnv.output).toContain(RESOLVED_MSG);
+        expect(childSetsNodeEnv.output).toContain('APP_ENV=development');
+
+        const childSetsEmptyNodeEnv = runCheck({ NODE_ENV: 'test', CI: 'false', SET_NODE_ENV: '' }, ['--inject', 'blob']);
+        expect(childSetsEmptyNodeEnv.exitCode).toBe(0);
+        expect(childSetsEmptyNodeEnv.output).toContain(RESOLVED_MSG);
+        expect(childSetsEmptyNodeEnv.output).toContain('APP_ENV=development');
+
+        const childSetsSameNodeEnv = runCheck({ NODE_ENV: 'test', CI: 'false', SET_NODE_ENV: 'test' });
+        expect(childSetsSameNodeEnv.exitCode).toBe(0);
+        expect(childSetsSameNodeEnv.output).toContain(RESOLVED_MSG);
+        expect(childSetsSameNodeEnv.output).toContain('APP_ENV=test');
+
+        // 4. Child changing remaining ambient CI still triggers drift via builtinInputs.
+        const childSetsCi = runCheck({ NODE_ENV: 'test', CI: 'false', SET_CI: 'true' });
+        expect(childSetsCi.exitCode).toBe(0);
+        expect(childSetsCi.output).toContain(RESOLVED_MSG);
+        expect(childSetsCi.output).toContain('APP_ENV=preview');
+
+        // 5. `varlock run --include-internal` does NOT strip NODE_ENV, so if a child
+        // explicitly unsets NODE_ENV it must drift (not silently reuse APP_ENV=test).
+        const includeInternalUnset = runCheck(
+          { NODE_ENV: 'test', CI: 'false', UNSET_NODE_ENV: '1' },
+          ['--include-internal'],
+        );
+        expect(includeInternalUnset.exitCode).toBe(0);
+        expect(includeInternalUnset.output).toContain(RESOLVED_MSG);
+        expect(includeInternalUnset.output).toContain('APP_ENV=development');
+
+        // 6. Parent `auto-load` without `varlock run` does NOT strip NODE_ENV either,
+        // so spawning a child with NODE_ENV removed must drift to development.
+        fs.writeFileSync(join(dir, 'parent-autoload.mjs'), [
+          "import { spawnSync } from 'node:child_process';",
+          "await import('varlock/auto-load');",
+          'const childEnv = { ...process.env };',
+          "if (process.env.DELETE_NODE_ENV_FOR_CHILD === '1') delete childEnv.NODE_ENV;",
+          "const child = spawnSync(process.execPath, ['check-env.mjs'], { env: childEnv, encoding: 'utf-8' });",
+          'process.stdout.write(child.stdout || "");',
+          'process.stderr.write(child.stderr || "");',
+          'process.exit(child.status ?? 1);',
+        ].join('\n'));
+        const autoloadChildUnset = spawnSync(process.execPath, ['parent-autoload.mjs'], {
+          cwd: dir,
+          env: buildCleanEnv({ NODE_ENV: 'test', CI: 'false', DELETE_NODE_ENV_FOR_CHILD: '1' }),
+          encoding: 'utf-8',
+        });
+        const autoloadChildUnsetOut = (autoloadChildUnset.stdout ?? '') + (autoloadChildUnset.stderr ?? '');
+        expect(autoloadChildUnset.status).toBe(0);
+        expect(autoloadChildUnsetOut).toContain(RESOLVED_MSG);
+        expect(autoloadChildUnsetOut).toContain('APP_ENV=development');
+
+        // 7. Required @internal NODE_ENV also reuses cleanly instead of failing validation
+        // on a bogus child fallback where NODE_ENV was already stripped.
+        fs.writeFileSync(join(dir, '.env.schema'), `# @defaultSensitive=false
+# ---
+# @internal
+NODE_ENV=
+APP_ENV=$VARLOCK_ENV
+`);
+        const requiredUnchanged = runCheck({ NODE_ENV: 'test', CI: 'false' });
+        expect(requiredUnchanged.exitCode).toBe(0);
+        expect(requiredUnchanged.output).toContain(REUSED_MSG);
+        expect(requiredUnchanged.output).toContain('APP_ENV=test HAS_NODE_ENV=false');
+
+        // 8. @internal CI=false overriding GITHUB_ACTIONS=true: unchanged child reuses
+        // CI_MODE=false; setting CI=true or unsetting GITHUB_ACTIONS both drift.
+        fs.writeFileSync(join(dir, '.env.schema'), `# @defaultSensitive=false
+# ---
+# @internal @optional
+CI=
+CI_MODE=$VARLOCK_IS_CI
+`);
+        fs.writeFileSync(join(dir, 'check-ci.mjs'), [
+          "if ('SET_CI' in process.env) process.env.CI = process.env.SET_CI;",
+          "if (process.env.UNSET_GHA === '1') delete process.env.GITHUB_ACTIONS;",
+          "await import('varlock/auto-load');",
+          "console.log('CI_MODE=' + process.env.CI_MODE + ' HAS_CI=' + ('CI' in process.env));",
+        ].join('\n'));
+        const runCiCheck = (extraEnv: Record<string, string>) => {
+          const result = spawnSync(
+            process.execPath,
+            [VARLOCK_CLI, 'run', '--', process.execPath, 'check-ci.mjs'],
+            { cwd: dir, env: buildCleanEnv(extraEnv), encoding: 'utf-8' },
+          );
+          return {
+            exitCode: result.status ?? 1,
+            output: (result.stdout ?? '') + (result.stderr ?? ''),
+          };
+        };
+        const ciUnchanged = runCiCheck({ CI: 'false', GITHUB_ACTIONS: 'true' });
+        expect(ciUnchanged.exitCode).toBe(0);
+        expect(ciUnchanged.output).toContain(REUSED_MSG);
+        expect(ciUnchanged.output).toContain('CI_MODE=false HAS_CI=false');
+
+        const ciChildSetsTrue = runCiCheck({ CI: 'false', GITHUB_ACTIONS: 'true', SET_CI: 'true' });
+        expect(ciChildSetsTrue.exitCode).toBe(0);
+        expect(ciChildSetsTrue.output).toContain(RESOLVED_MSG);
+        expect(ciChildSetsTrue.output).toContain('CI_MODE=true');
+
+        const ciChildUnsetsGha = runCiCheck({ CI: 'false', GITHUB_ACTIONS: 'true', UNSET_GHA: '1' });
+        expect(ciChildUnsetsGha.exitCode).toBe(0);
+        expect(ciChildUnsetsGha.output).toContain(RESOLVED_MSG);
+        expect(ciChildUnsetsGha.output).toContain('CI_MODE=false');
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 });
