@@ -25,6 +25,8 @@ const GRAPH = {
   sources: [],
   settings: {},
   overrideKeys: ['PUBLIC_FOO'],
+  internalKeys: ['SECRET_ZERO'],
+  builtinInputs: { VARLOCK_IS_CI: 'deadbeef01234567' },
   injectedAtBuild: true,
   config: {
     PUBLIC_FOO: { value: 'public-foo', isSensitive: false },
@@ -132,6 +134,8 @@ describe('getFrozenBundlePayload', () => {
     const frozen = JSON.parse(decryptEnvBlobSync(payload, KEY));
     expect(frozen.frozen).toBe(true);
     expect(frozen.overrideKeys).toEqual([]);
+    expect(frozen.internalKeys).toBeUndefined();
+    expect(frozen.builtinInputs).toBeUndefined();
     expect(frozen.injectedAtBuild).toBeUndefined();
     expect(frozen.freezeId).toBe(freezeId);
   });

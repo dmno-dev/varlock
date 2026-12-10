@@ -29,6 +29,7 @@ import { VARLOCK_VERSION_ID } from '../../lib/varlock-version';
 import { BUILTIN_VARS, isBuiltinVar } from './builtin-vars';
 import { isVarlockReservedKey } from './reserved-vars';
 import { normalizeOverrideKeys } from '../../lib/injected-env-provenance';
+import { getEnvDerivedBuiltinDriftValue, hashBuiltinDriftValue } from '../../lib/builtin-env-values';
 import { generateProxyPlaceholderForItem } from '../../proxy/placeholder';
 import {
   PROXY_APPROVAL_EACH_VALUES, REMOVED_PROXY_RULE_OPTIONS,
@@ -179,6 +180,23 @@ export type SerializedEnvGraph = {
   }>;
   /** Keys that were genuine process.env overrides at this invocation, so nested varlock invocations re-apply exactly those (and nothing else) as overrides. */
   overrideKeys?: Array<string>;
+  /**
+   * Names of schema keys stripped from the child environment (`@internal` items, plus
+   * any `--filter`-excluded key that affected a recorded `VARLOCK_*` builtin) — keys
+   * only, never values. Because `varlock run` removes these keys before spawning the
+   * child, any one appearing in the ambient env later (for example set by a test setup
+   * script before `varlock/auto-load`) triggers fallback re-resolution. Omitted when empty.
+   */
+  internalKeys?: Array<string>;
+  /**
+   * Hashed snapshots of env-derived builtin `VARLOCK_*` values (such as `VARLOCK_IS_CI`
+   * and `VARLOCK_ENV`) that resolved through their builtin resolvers rather than an
+   * explicit schema value or process.env override, computed against the post-stripping
+   * ambient env the child will actually inherit. Lets automatic blob reuse detect
+   * changes to surviving ambient inputs like `CI` or `NODE_ENV` without false drift
+   * when an input key was deliberately stripped (and without storing raw values).
+   */
+  builtinInputs?: Record<string, string>;
   /**
    * true = this payload was resolved at BUILD time and baked into build output. Set only
    * by the integration injection preludes, never by the graph serializer. It lives INSIDE
@@ -1289,7 +1307,21 @@ export class EnvGraph {
     return envObject;
   }
 
-  getSerializedGraph(opts?: { includeInternal?: boolean, filterKeys?: Set<string> }): SerializedEnvGraph {
+  getSerializedGraph(opts?: {
+    includeInternal?: boolean,
+    filterKeys?: Set<string>,
+    /**
+     * Which schema keys the caller will strip from the child's `process.env`
+     * (e.g. `varlock run` strips `@internal` unless `--include-internal`, and
+     * strips `--filter`-excluded keys). When set, `builtinInputs` is computed
+     * against that post-stripping ambient env so an unchanged child doesn't
+     * falsely drift when a builtin input like `NODE_ENV` or `CI` was deliberately
+     * stripped; callers that do NOT strip keys from `process.env` (e.g. `varlock
+     * run --include-internal` or `auto-load` via `varlock load`) leave these false
+     * so a child unsetting the key still drifts.
+     */
+    childEnvStrips?: { internal?: boolean, filtered?: boolean },
+  }): SerializedEnvGraph {
     const serializedGraph: SerializedEnvGraph = {
       blobFormatVersion: SERIALIZED_ENV_GRAPH_FORMAT_VERSION,
       varlockVersion: VARLOCK_VERSION_ID,
@@ -1315,6 +1347,58 @@ export class EnvGraph {
         .map((fullPath) => path.relative(this.basePath ?? '', fullPath))
         .sort();
     }
+    let filterScope: Set<string> | undefined;
+    if (opts?.filterKeys) {
+      const rootDepSeeds = new Set<string>(opts.filterKeys);
+      for (const source of this.sortedDataSources) {
+        if (source._envFlagKey) rootDepSeeds.add(source._envFlagKey);
+        for (const dec of source.rootDecorators) {
+          for (const dep of dec.decValueResolver?.deps ?? []) rootDepSeeds.add(dep);
+        }
+      }
+      filterScope = this.expandKeysWithTransitiveDeps(rootDepSeeds);
+    }
+    const stripInternalFromChild = !!opts?.childEnvStrips?.internal && !opts?.includeInternal;
+    const stripFilteredFromChild = !!opts?.childEnvStrips?.filtered && !!opts?.filterKeys;
+    const strippedBuiltinEnvKeys: Array<string> = [];
+    if (stripInternalFromChild || stripFilteredFromChild) {
+      for (const itemKey of this.sortedConfigKeys) {
+        if (isVarlockReservedKey(itemKey)) continue;
+        const item = this.configSchema[itemKey];
+        const willStripFromChild = (stripInternalFromChild && item.isInternal)
+          || (stripFilteredFromChild && !opts!.filterKeys!.has(itemKey));
+        if (
+          willStripFromChild
+          && Object.prototype.hasOwnProperty.call(this.processEnvForBuiltins, itemKey)
+          && this.processEnvForBuiltins[itemKey] !== undefined
+        ) {
+          strippedBuiltinEnvKeys.push(itemKey);
+        }
+      }
+    }
+    // Lazily materialize the post-stripping env/CI info only when an eligible
+    // env-derived `VARLOCK_*` builtin is actually serialized, avoiding cloning
+    // process.env or running CI detection on schemas without builtins.
+    let envForBuiltinDrift: Record<string, string | undefined> | undefined;
+    let ciEnvForDrift: CiEnvInfo | undefined;
+    const getBuiltinDriftContext = () => {
+      if (!envForBuiltinDrift || !ciEnvForDrift) {
+        if (strippedBuiltinEnvKeys.length > 0) {
+          envForBuiltinDrift = { ...this.processEnvForBuiltins };
+          for (const strippedKey of strippedBuiltinEnvKeys) delete envForBuiltinDrift[strippedKey];
+          ciEnvForDrift = getCiEnv(envForBuiltinDrift);
+        } else {
+          envForBuiltinDrift = this.processEnvForBuiltins;
+          ciEnvForDrift = this.ciEnvInfo;
+        }
+      }
+      return { env: envForBuiltinDrift, ciEnv: ciEnvForDrift };
+    };
+
+    const internalKeysSet = new Set<string>();
+    const builtinInputs: Record<string, string> = {};
+    const changedBuiltins: Array<{ key: string, baseline: unknown, raw: unknown }> = [];
+
     for (const itemKey of this.sortedConfigKeys) {
       // _VARLOCK_* keys configure varlock's own behavior and must never land in the blob:
       // e.g. _VARLOCK_ENV_KEY encrypts the blob itself (the runtime already has it via
@@ -1322,10 +1406,36 @@ export class EnvGraph {
       // reserved prefix so any current/future infra var is excluded automatically.
       if (isVarlockReservedKey(itemKey)) continue;
       const item = this.configSchema[itemKey];
+      // Record hashed env-derived builtin snapshots when the builtin resolver actually
+      // produced the value (not a schema static value or explicit process.env override),
+      // even if the builtin item was marked @internal.
+      if (
+        item.isBuiltin
+        && !item.isOverridden
+        && !item.activeValueDef?.source
+        && (!filterScope || filterScope.has(itemKey))
+      ) {
+        const rawDriftVal = getEnvDerivedBuiltinDriftValue(itemKey, this.ciEnvInfo, this.processEnvForBuiltins);
+        if (rawDriftVal !== undefined) {
+          const driftCtx = getBuiltinDriftContext();
+          const driftVal = strippedBuiltinEnvKeys.length > 0
+            ? getEnvDerivedBuiltinDriftValue(itemKey, driftCtx.ciEnv, driftCtx.env)
+            : rawDriftVal;
+          if (driftVal !== undefined) {
+            builtinInputs[itemKey] = hashBuiltinDriftValue(driftVal);
+            if (rawDriftVal !== driftVal) {
+              changedBuiltins.push({ key: itemKey, baseline: driftVal, raw: rawDriftVal });
+            }
+          }
+        }
+      }
       // @internal items are never injected into the app, so the blob (delivered to the app
       // process via __VARLOCK_ENV) must exclude them entirely. Inspection callers
       // (e.g. `load --format json-full`) opt in via includeInternal to show them, flagged.
-      if (item.isInternal && !opts?.includeInternal) continue;
+      if (item.isInternal && !opts?.includeInternal) {
+        if (!filterScope || filterScope.has(itemKey)) internalKeysSet.add(itemKey);
+        continue;
+      }
       // when set (e.g. via the CLI `--filter` flag), only include selected keys
       if (opts?.filterKeys && !opts.filterKeys.has(itemKey)) continue;
       // raw pre-coercion form of a process.env override, when it differs from the
@@ -1364,9 +1474,35 @@ export class EnvGraph {
     serializedGraph.overrideKeys = normalizeOverrideKeys(
       Object.keys(this.overrideValues).filter(
         (k) => k in this.configSchema && !isVarlockReservedKey(k)
+          && (!this.configSchema[k].isInternal || !!opts?.includeInternal)
           && (!opts?.filterKeys || opts.filterKeys.has(k)),
       ),
     );
+    // If stripping a schema key (e.g. an @internal or --filter-excluded `NODE_ENV`/`CI`)
+    // changed a recorded builtin's drift snapshot, also track that stripped key in
+    // `internalKeys` even under `--filter` (where `filterScope` only follows explicit
+    // schema refs, not implicit ambient inputs to `VARLOCK_*` builtins). That way, a
+    // child setting e.g. `NODE_ENV=production` still triggers drift even when the
+    // stripped baseline (`development`) happens to match `NODE_ENV=production`.
+    if (changedBuiltins.length > 0 && envForBuiltinDrift) {
+      for (const strippedKey of strippedBuiltinEnvKeys) {
+        if (internalKeysSet.has(strippedKey)) continue;
+        const withKey = { ...envForBuiltinDrift, [strippedKey]: this.processEnvForBuiltins[strippedKey] };
+        const ciWithKey = getCiEnv(withKey);
+        const withoutKey = { ...this.processEnvForBuiltins };
+        delete withoutKey[strippedKey];
+        const ciWithoutKey = getCiEnv(withoutKey);
+        const affectedAnyBuiltin = changedBuiltins.some(({ key: builtinKey, baseline, raw }) => (
+          getEnvDerivedBuiltinDriftValue(builtinKey, ciWithKey, withKey) !== baseline
+          || getEnvDerivedBuiltinDriftValue(builtinKey, ciWithoutKey, withoutKey) !== raw
+        ));
+        if (affectedAnyBuiltin) internalKeysSet.add(strippedKey);
+      }
+    }
+    if (internalKeysSet.size > 0) {
+      serializedGraph.internalKeys = this.sortedConfigKeys.filter((k) => internalKeysSet.has(k));
+    }
+    if (Object.keys(builtinInputs).length > 0) serializedGraph.builtinInputs = builtinInputs;
 
     // expose a few root level settings
     const redactSetting = parseRedactSetting(this.getRedactRootDec()?.resolvedValue);

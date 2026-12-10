@@ -1,5 +1,6 @@
 import { asyncExec } from '@env-spec/utils/exec-helpers';
-import { type CiEnvInfo, type DeploymentEnvironment } from '@varlock/ci-env-info';
+import { type CiEnvInfo } from '@varlock/ci-env-info';
+import { inferVarlockEnv } from '../../lib/builtin-env-values';
 import { SchemaError } from './errors';
 
 export type BuiltinVarDef = {
@@ -20,31 +21,6 @@ export type BuiltinVarDef = {
 };
 
 /**
- * Detect if we're running in a test environment.
- * This check runs first, even before CI detection.
- */
-function detectTestEnvironment(env: Record<string, string | undefined>): boolean {
-  return !!(
-    env.NODE_ENV === 'test'
-    || env.JEST_WORKER_ID
-    || env.VITEST
-    || env.VITEST_POOL_ID
-  );
-}
-
-/**
- * Infer deployment environment from branch name.
- * Used when CI is detected but platform doesn't provide explicit environment.
- */
-function inferFromBranch(branch: string): DeploymentEnvironment {
-  const lower = branch.toLowerCase();
-  if (['main', 'master', 'production', 'prod'].includes(lower)) return 'production';
-  if (['staging', 'stage', 'develop', 'dev'].includes(lower)) return 'staging';
-  if (['qa', 'test'].includes(lower)) return 'test';
-  return 'preview';
-}
-
-/**
  * Attempt to get the current git branch via `git branch --show-current`.
  * Returns undefined if git is unavailable, not in a git repo, or in a detached HEAD state.
  */
@@ -56,35 +32,6 @@ async function getGitBranch(): Promise<string | undefined> {
   } catch {
     return undefined;
   }
-}
-
-/**
- * Multi-tier environment detection strategy:
- * 1. Test environment detection (NODE_ENV=test, JEST_WORKER_ID, VITEST, etc.)
- * 2. Platform-provided environment (Vercel VERCEL_ENV, Netlify CONTEXT)
- * 3. Branch name inference (main/master→production, staging/develop→staging, others→preview)
- * 4. deployed in CI → preview
- * 5. not CI, default to development
- */
-function inferVarlockEnv(ciEnv: CiEnvInfo, processEnv: Record<string, string | undefined>): {
-  env: DeploymentEnvironment,
-  /** true when nothing identified the environment and we fell back to a bare guess */
-  isGuess: boolean,
-} {
-  // Tier 1: Test detection (runs first, even in CI)
-  if (detectTestEnvironment(processEnv)) return { env: 'test', isGuess: false };
-
-  // Tier 2: Platform-provided (Vercel, Netlify, etc.)
-  if (ciEnv.environment) return { env: ciEnv.environment, isGuess: false };
-
-  // Tier 3: Branch inference (when in CI with branch info)
-  if (ciEnv.isCI && ciEnv.branch) return { env: inferFromBranch(ciEnv.branch), isGuess: false };
-
-  // Tier 4: deployed in CI = preview
-  if (ciEnv.isCI) return { env: 'preview', isGuess: true };
-
-  // Tier 5: not CI, default to development
-  return { env: 'development', isGuess: false };
 }
 
 export const BUILTIN_VARS: Record<string, BuiltinVarDef> = {

@@ -56,11 +56,62 @@ describe('@internal item decorator', () => {
     const g = await loadSchema(outdent`
       # @internal
       OP_TOKEN=abc123
+      # @internal
+      RAW_SECRET=never-in-blob
       DB_URL=concat("x-", ref(OP_TOKEN))
     `);
     const blob = g.getSerializedGraph();
     expect(blob.config).not.toHaveProperty('OP_TOKEN');
+    expect(blob.config).not.toHaveProperty('RAW_SECRET');
     expect(blob.config).toHaveProperty('DB_URL');
+    expect(blob.internalKeys).toEqual(['OP_TOKEN', 'RAW_SECRET']);
+    expect(JSON.stringify(blob)).not.toContain('never-in-blob');
+  });
+
+  it('omits internalKeys when there are no internal items and excludes unrelated filtered internal keys', async () => {
+    const plain = await loadSchema('PUBLIC_VAR=hello');
+    expect(plain.getSerializedGraph().internalKeys).toBeUndefined();
+
+    const mixed = await loadSchema(outdent`
+      # @internal
+      USED_INTERNAL=used-secret
+      # @internal
+      UNUSED_INTERNAL=unused-secret
+      PUBLIC_VAR=hello
+      DERIVED=concat("v-", ref(USED_INTERNAL))
+    `);
+    const filteredPublic = mixed.getSerializedGraph({ filterKeys: new Set(['PUBLIC_VAR']) });
+    expect(filteredPublic.internalKeys).toBeUndefined();
+    const filteredDerived = mixed.getSerializedGraph({ filterKeys: new Set(['DERIVED']) });
+    expect(filteredDerived.config).not.toHaveProperty('USED_INTERNAL');
+    expect(filteredDerived.internalKeys).toEqual(['USED_INTERNAL']);
+    expect(JSON.stringify(filteredDerived)).not.toContain('UNUSED_INTERNAL');
+    expect(JSON.stringify(filteredDerived)).not.toContain('unused-secret');
+  });
+
+  it('strips internalKeys and builtinInputs from frozen env payloads', async () => {
+    const { buildFrozenEnv } = await import('../../lib/build-frozen-env');
+    const g = new EnvGraph();
+    g.processEnvOverride = { CI: 'false' };
+    g.overrideValues = {};
+    await g.setRootDataSource(new DotEnvFileDataSource('.env.schema', {
+      overrideContents: outdent`
+        # @defaultSensitive=false
+        # ---
+        # @internal
+        TEST_PORT=7000
+        SERVICE_URL=http://localhost:\${TEST_PORT}
+        CI_MODE=$VARLOCK_IS_CI
+      `,
+    }));
+    await g.finishLoad();
+    const { payload } = await buildFrozenEnv(g);
+    const unfrozen = g.getSerializedGraph();
+    expect(unfrozen.internalKeys).toEqual(['TEST_PORT']);
+    expect(unfrozen.builtinInputs).toHaveProperty('VARLOCK_IS_CI');
+    expect(payload.internalKeys).toBeUndefined();
+    expect(payload.builtinInputs).toBeUndefined();
+    expect(payload.overrideKeys).toEqual([]);
   });
 
   it('is included (flagged) in the serialized graph when includeInternal is set', async () => {
