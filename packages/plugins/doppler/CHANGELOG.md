@@ -5,6 +5,13 @@
 
 
 
+
+## 2.0.3
+<sub>2026-12-10</sub>
+
+- [#1359](https://github.com/dmno-dev/varlock/pull/1359)  *(patch)*
+  Mask sensitive values that appear in resolution errors (e.g. a token echoed back by an HTTP client), and reject Doppler service tokens containing whitespace or control characters instead of passing them to fetch
+
 ## 2.0.2
 <sub>2026-10-09</sub>
 
