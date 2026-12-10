@@ -1061,16 +1061,13 @@ export class EnvGraph {
    * the terminal and CI logs and included in json output, so rather than rely on every
    * plugin to sanitize its own errors, scrub them here once values are known.
    *
-   * Scoped on purpose, since items are sensitive by default and plenty of them hold
-   * ordinary text: only ResolutionErrors (schema and validation diagnostics are written by
-   * varlock itself and may name a value on purpose), and only values of at least
-   * SHORT_SENSITIVE_VALUE_LENGTH, so an env name like "preview" or "dev" in a message
-   * stays readable. Safe to call repeatedly.
+   * Only ResolutionErrors are scrubbed: schema and validation diagnostics are written by
+   * varlock itself and may name a value on purpose (e.g. the guessed VARLOCK_ENV warning).
+   * The same values runtime redaction masks are scrubbed (see collectRedactableSensitiveStrings).
+   * Safe to call repeatedly.
    */
   scrubSensitiveValuesFromErrors() {
-    const sensitiveStrings = this.collectRedactableSensitiveStrings()
-      .map(({ str }) => str)
-      .filter((str) => str.length >= SHORT_SENSITIVE_VALUE_LENGTH);
+    const sensitiveStrings = this.collectRedactableSensitiveStrings().map(({ str }) => str);
     if (!sensitiveStrings.length) return;
     const resolutionErrors = new Set<Error>();
     for (const source of this.sortedDataSources) {

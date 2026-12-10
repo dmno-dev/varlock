@@ -73,19 +73,19 @@ describe('sensitive values are scrubbed from errors', () => {
     expect(g.configSchema.A.errors[0].message).toContain(TOKEN);
   });
 
-  test('short sensitive values are left alone, so env names stay readable', async () => {
+  test('short sensitive values are scrubbed too', async () => {
     const g = await pluginTest({
-      injectValues: { TOKEN: 'preview' },
+      injectValues: { TOKEN: 'sh0rt' },
       schema: outdent`
         # @plugin(./plugins/test-plugin-leaky-errors/)
         # @initLeaky(token=$TOKEN)
         # ---
-        # @sensitive
+        # @sensitive={allowShortValue=true}
         TOKEN=
         A=leakyResolutionError()
       `,
       expectValues: { A: Error },
     })();
-    expect(g.configSchema.A.errors[0].message).toContain('Bearer preview');
+    expect(allErrorText(g)).not.toContain('sh0rt');
   });
 });
