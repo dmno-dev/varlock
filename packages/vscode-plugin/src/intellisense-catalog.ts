@@ -351,6 +351,7 @@ export const DATA_TYPES: Array<DataTypeInfo> = [
       { name: 'allowedProtocols', insertText: 'allowedProtocols=[${1:http}, ${2:https}]', documentation: 'Allowed protocols. Defaults to `http` and `https`; use `"*"` to allow any.' },
       { name: 'allowNoHost', insertText: `allowNoHost=${booleanChoiceSnippet()}`, documentation: 'Allow URLs with no host, like `sqlite:///app.db` or `file:///etc/hosts`.' },
       { name: 'allowedDomains', insertText: 'allowedDomains=[${1:example.com}]', documentation: 'Restrict the URL host to an allowed list. Matched in full, not as substrings. An entry without a port allows any port; add one to pin it. Each entry is a hostname with an optional port, with no scheme, path, or credentials. A bare string is a single host.' },
+      { name: 'allowPublicPassword', insertText: `allowPublicPassword=${booleanChoiceSnippet()}`, documentation: 'Do not warn when the URL has a password and the item is not sensitive, for a password meant to be public (like a local dev database).' },
       { name: 'noTrailingSlash', insertText: `noTrailingSlash=${booleanChoiceSnippet()}`, documentation: 'Disallow a trailing slash on the URL, so the value is safe to concatenate onto. A root `/` counts.' },
       { name: 'matches', insertText: 'matches=${1:regex("pattern")}', documentation: 'A regular expression that the full URL must match, as a regex() call.' },
     ],

@@ -908,6 +908,41 @@ describe('per-item @sensitive={preventLeaks=false}', () => {
     expect(g.configSchema.DATABASE_URL.errors.map((e) => e.message)).toEqual(['Value contains the sensitive value of DB_PASSWORD']);
   });
 
+  test('an unrelated sensitive match does not hide a password in a public URL', async () => {
+    const g = await loadSchema(outdent`
+      # @defaultRequired=false
+      # ---
+      # @sensitive
+      DEPLOY_HOST=prod-db.example.test
+
+      # @public
+      DATABASE_URL=postgres://user:unrelated-password@prod-db.example.test/db
+    `);
+    expect(g.configSchema.DATABASE_URL.errors.map((e) => e.message)).toEqual([
+      'Value contains the sensitive value of DEPLOY_HOST',
+      'Value is a URL containing a password, but this item is not sensitive',
+    ]);
+  });
+
+  test('url(allowPublicPassword=true) accepts a password on a public item', async () => {
+    const g = await loadSchema(outdent`
+      # @defaultRequired=false
+      # ---
+      # @public @type=url(allowedProtocols=[postgres], allowPublicPassword=true)
+      LOCAL_DB_URL=postgres://postgres:postgres@localhost/db
+
+      # @sensitive @type=url(allowedProtocols=[postgres], allowPublicPassword=true)
+      SENSITIVE_DB_URL=postgres://admin:an0th3rs3cr3t@other/db
+
+      # @public @type=url(allowedProtocols=[postgres])
+      OTHER_DB_URL=postgres://postgres:postgres@localhost/other
+    `);
+    expect(g.configSchema.LOCAL_DB_URL.validationState).toBe('valid');
+    // a no-op on a sensitive item, since sensitivity can vary by environment
+    expect(g.configSchema.SENSITIVE_DB_URL.validationState).toBe('valid');
+    expect(g.configSchema.OTHER_DB_URL.errors.map((e) => e.message)).toEqual(['Value is a URL containing a password, but this item is not sensitive']);
+  });
+
   // a short sensitive value inside a public one is more collision than leak, but that
   // collision is confirmed rather than hypothetical - redaction really will rewrite the
   // public value - so it warns even though `allowShortValue` silenced the generic warning

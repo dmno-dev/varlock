@@ -94,6 +94,12 @@ type EnvGraphDataTypeDef<CoerceReturnType, ValidateInputType = FallbackIfUnknown
    */
   internal?: boolean,
 
+  /**
+   * a password in this type's value is expected even when the item is not sensitive, so
+   * varlock does not warn about it (e.g. `url(allowPublicPassword=true)`)
+   */
+  allowsPublicPassword?: boolean,
+
   /** adds docs info for these  */
   docs?: Array<string | { url: string, description: string }>;
   // do we want to allow adding settings that usually come from other decorators?
@@ -124,6 +130,7 @@ export class EnvGraphDataType {
   get icon() { return this.def.icon; }
   get isSensitive() { return this.def.sensitive; }
   get isInternal() { return this.def.internal; }
+  get allowsPublicPassword() { return this.def.allowsPublicPassword ?? false; }
   get docsEntries() { return this.def.docs; }
   get coercedType() { return this.def.coercedType; }
 
@@ -527,9 +534,12 @@ const UrlDataType = createEnvGraphDataType(
     noTrailingSlash?: boolean
     /** A regular expression or string pattern that the full URL must match. */
     matches?: RegExp | string
+    /** Accept a password in the URL on a non-sensitive item without warning. */
+    allowPublicPassword?: boolean
   }) => ({
     name: 'url',
     icon: 'carbon:url',
+    allowsPublicPassword: settings?.allowPublicPassword === true,
     // A valid, unique, non-routable URL (`.invalid` is reserved, RFC 2606).
     generatePlaceholder: (seed) => `https://${seed}.invalid/`,
     coerce(rawVal) {
