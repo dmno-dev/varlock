@@ -82,12 +82,36 @@ export function scrubSensitiveStringsFromError(err: Error, sensitiveStrings: Arr
     }
     return out;
   };
+  // never throws: some errors expose read-only text (e.g. DOMException's `message` is a
+  // getter, and fetch aborts/timeouts reject with one), and a failure here must not turn
+  // a recorded resolver error into a crash
+  const scrubProp = (obj: any, key: string) => {
+    try {
+      const val = obj[key];
+      if (typeof val !== 'string') return;
+      const scrubbed = scrub(val);
+      if (scrubbed === val) return;
+      try {
+        obj[key] = scrubbed;
+      } catch {
+        // read-only accessor - shadow it with an own property
+      }
+      if (obj[key] !== scrubbed) {
+        Object.defineProperty(obj, key, {
+          value: scrubbed, writable: true, configurable: true, enumerable: false,
+        });
+      }
+    } catch {
+      // frozen or otherwise unwritable - nothing more we can do
+    }
+  };
   const scrubOne = (e: any) => {
     if (!e || typeof e !== 'object') return;
-    if (typeof e.message === 'string') e.message = scrub(e.message);
-    if (typeof e.stack === 'string') e.stack = scrub(e.stack);
-    if (typeof e.more?.tip === 'string') e.more.tip = scrub(e.more.tip);
-    if (typeof e.tip === 'string' && Object.getOwnPropertyDescriptor(e, 'tip')?.writable) e.tip = scrub(e.tip);
+    scrubProp(e, 'message');
+    scrubProp(e, 'stack');
+    // VarlockError's `tip` is a getter over `more.tip`, so scrub the source first
+    if (e.more && typeof e.more === 'object') scrubProp(e.more, 'tip');
+    scrubProp(e, 'tip');
   };
   scrubOne(err);
   scrubOne((err as any).originalError);

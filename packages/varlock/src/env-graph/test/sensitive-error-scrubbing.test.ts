@@ -88,4 +88,22 @@ describe('sensitive values are scrubbed from errors', () => {
     })();
     expect(allErrorText(g)).not.toContain('sh0rt');
   });
+
+  test('errors with read-only text (DOMException) do not break resolution', async () => {
+    const g = await pluginTest({
+      injectValues: { TOKEN },
+      schema: outdent`
+        # @plugin(./plugins/test-plugin-leaky-errors/)
+        # @initLeaky(token=$TOKEN)
+        # ---
+        # @sensitive
+        TOKEN=
+        A=leakyDomExceptionCause()
+        B=cleanDomExceptionCause()
+      `,
+      expectValues: { A: Error, B: Error },
+    })();
+    expect(g.configSchema.B.errors[0].message).toContain('request timed out');
+    expect(allErrorText(g)).not.toContain(TOKEN);
+  });
 });
