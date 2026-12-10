@@ -323,6 +323,7 @@
         "@env-spec/utils": "workspace:^",
         "@types/node": "catalog:",
         "ky": "catalog:",
+        "outdent": "catalog:",
         "tsdown": "catalog:",
         "varlock": "workspace:^",
         "vitest": "catalog:",

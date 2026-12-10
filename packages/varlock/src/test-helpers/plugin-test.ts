@@ -90,7 +90,7 @@ export function pluginTest(spec: PluginTestSpec) {
         ...g.plugins.filter((p) => p.loadingError).map((p) => p.loadingError!),
       ];
       expect(allErrors.length, 'Expected an error, but none found').toBeGreaterThan(0);
-      return; // don't resolve if we expected errors
+      return g; // don't resolve if we expected errors
     }
 
     // verify no unexpected errors

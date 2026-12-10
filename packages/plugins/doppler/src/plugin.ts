@@ -78,9 +78,22 @@ class DopplerPluginInstance {
       });
     }
 
+    // surrounding whitespace (e.g. a trailing newline) is stripped by fetch anyway
+    const token = this.serviceToken.trim();
+    // Reject tokens that are not a valid header value before they reach fetch: some
+    // runtimes (e.g. Node) echo the whole invalid header, token included, in the error
+    if (/[^\x21-\x7E]/.test(token)) {
+      throw new ResolutionError('Doppler service token contains invalid characters', {
+        tip: [
+          'The token must not contain whitespace, line breaks, or other non-printable characters',
+          'Check for a stray newline or space when the token was copied into your env or CI secret',
+        ].join('\n'),
+      });
+    }
+
     // Service tokens use Bearer auth
     return {
-      Authorization: `Bearer ${this.serviceToken}`,
+      Authorization: `Bearer ${token}`,
     };
   }
 
@@ -158,7 +171,9 @@ class DopplerPluginInstance {
   }
 
   private handleDopplerError(err: any, operation: string): never {
-    const errorMsg = err?.message || String(err);
+    // Varlock errors thrown by this plugin are already safe to show
+    if (err instanceof SchemaError || err instanceof ResolutionError) throw err;
+
     const statusCode = err?.response?.status;
 
     const location = `project "${this.project}" config "${this.config}"`;
@@ -191,7 +206,12 @@ class DopplerPluginInstance {
       });
     }
 
-    throw new ResolutionError(`Failed to ${operation} in ${location}: ${errorMsg}`, {
+    // never forward the raw underlying error message, it can contain request details
+    // such as headers. Only a status code or a short error code / name is shown.
+    const reason = statusCode
+      ? `HTTP ${statusCode}`
+      : (err?.cause?.code || err?.code || err?.name || 'unknown error');
+    throw new ResolutionError(`Failed to ${operation} in ${location} (${reason})`, {
       tip: 'Check your network connection and Doppler service status at https://status.doppler.com',
     });
   }

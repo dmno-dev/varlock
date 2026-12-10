@@ -60,3 +60,36 @@ export function redactSensitiveDisplayValue(value: unknown): string | undefined 
   if (value === undefined || value === null || value === '') return undefined;
   return redactString(typeof value === 'string' ? value : String(value));
 }
+
+/**
+ * Replace every occurrence of the given sensitive strings in an error's text with their
+ * redacted form, in place. Covers the message, tip, stack, and the wrapped original error.
+ *
+ * Plugin and resolver errors often forward text from an underlying library (an HTTP
+ * client, a CLI's stderr), and that text can echo a credential back - for example Node's
+ * fetch rejects a malformed `Authorization` header with a message containing the whole
+ * header value. Scrubbing here keeps those values out of terminal and CI logs no matter
+ * which plugin produced the error.
+ */
+export function scrubSensitiveStringsFromError(err: Error, sensitiveStrings: Array<string>) {
+  if (!sensitiveStrings.length) return;
+  // longest first, so a value that contains another is replaced whole
+  const sorted = [...new Set(sensitiveStrings)].sort((a, b) => b.length - a.length);
+  const scrub = (str: string) => {
+    let out = str;
+    for (const s of sorted) {
+      if (out.includes(s)) out = out.replaceAll(s, redactString(s)!);
+    }
+    return out;
+  };
+  const scrubOne = (e: any) => {
+    if (!e || typeof e !== 'object') return;
+    if (typeof e.message === 'string') e.message = scrub(e.message);
+    if (typeof e.stack === 'string') e.stack = scrub(e.stack);
+    if (typeof e.more?.tip === 'string') e.more.tip = scrub(e.more.tip);
+    if (typeof e.tip === 'string' && Object.getOwnPropertyDescriptor(e, 'tip')?.writable) e.tip = scrub(e.tip);
+  };
+  scrubOne(err);
+  scrubOne((err as any).originalError);
+  scrubOne((err as any).cause);
+}

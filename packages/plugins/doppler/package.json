@@ -21,6 +21,7 @@
     "dev": "tsdown --watch",
     "build": "tsdown",
     "test": "vitest",
+    "test:ci": "vitest --run",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [
@@ -49,6 +50,7 @@
     "@env-spec/utils": "workspace:^",
     "@types/node": "catalog:",
     "ky": "catalog:",
+    "outdent": "catalog:",
     "tsdown": "catalog:",
     "varlock": "workspace:^",
     "vitest": "catalog:"
