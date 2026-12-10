@@ -262,9 +262,7 @@ describe('url data type', () => {
       ['https://a..b', 'not a valid hostname'],
       ['https://-.com', 'not a valid hostname'],
       ['https://.example.com', 'not a valid hostname'],
-      // whitespace the parser strips, but the raw value keeps
-      [' https://example.com', 'whitespace'],
-      ['https://example.com\n', 'whitespace'],
+      // whitespace inside the value (surrounding whitespace is trimmed during coercion)
       ['https://exa\tmple.com', 'whitespace'],
       ['https://example.com/a b', 'whitespace'],
     ])('warns on %j', async (value, expectedMessage) => {
@@ -669,7 +667,6 @@ describe('url data type', () => {
       ['https:example.com', 'scheme://host'],
       ['https:///example.com', 'scheme://host'],
       ['https://exa\tmple.com/', 'whitespace'],
-      ['https://example.com/\n', 'whitespace'],
       // WHATWG reads this as xn--fa-hia.de, Python's IDNA 2003 codec as fass.de
       ['https://faß.de/', 'ASCII'],
     ])('rejects %j whose host other parsers may read differently', async (value, expectedError) => {
@@ -679,6 +676,17 @@ describe('url data type', () => {
       `, { overrideValues: { MY_URL: value } });
       expect(g.configSchema.MY_URL.isValid).toBe(false);
       expect(g.configSchema.MY_URL.errors[0]?.message).toContain(expectedError);
+    });
+
+    // surrounding whitespace is trimmed during coercion, so the value the app receives
+    // is exactly the one the allowlist checked
+    it.each([' https://example.com/', 'https://example.com/\n'])('trims %j before checking the allowlist', async (value) => {
+      const g = await loadAndResolve(outdent`
+        # @type=url(allowedDomains=[example.com])
+        MY_URL=
+      `, { overrideValues: { MY_URL: value } });
+      expect(g.configSchema.MY_URL.isValid).toBe(true);
+      expect(g.configSchema.MY_URL.resolvedValue).toBe('https://example.com/');
     });
 
     it('rejects IPv4 shorthand when an allowlist is set', async () => {
@@ -2034,6 +2042,29 @@ describe('record data type', () => {
       expect(g.configSchema.ITEM.isValid).toBe(false);
       expect(g.configSchema.ITEM.validationErrors?.[0]?.message).toContain('"UPPER"');
     });
+
+    // keys are delivered as written, so a key that only matches after coercion would
+    // pass validation but miss a lookup by the valid key
+    it.each([
+      ['enum(us, eu)', ' us ', 'written exactly as "us"'],
+      ['string(toLowerCase=true)', 'US', 'written exactly as "us"'],
+      ['enum(us, eu)', ' ', 'Key is empty'],
+    ])('rejects keys that coercion would change (keyType=%s, key %j)', async (keyType, key, expected) => {
+      const g = await loadAndResolve(outdent`
+        # @type=record(string, keyType=${keyType})
+        ITEM=
+      `, { overrideValues: { ITEM: JSON.stringify({ [key]: 'value' }) } });
+      expect(g.configSchema.ITEM.isValid).toBe(false);
+      expect(g.configSchema.ITEM.validationErrors?.[0]?.message).toContain(expected);
+    });
+
+    it('accepts numeric enum keys', async () => {
+      const g = await loadAndResolve(outdent`
+        # @type=record(string, keyType=enum(1, 2))
+        ITEM=
+      `, { overrideValues: { ITEM: '{"1":"a"}' } });
+      expect(g.configSchema.ITEM.isValid).toBe(true);
+    });
   });
 
   describe('record options', () => {
@@ -2684,5 +2715,94 @@ describe('multi-line composite literal values', () => {
       { name: 'a', weight: 1 },
       { name: 'b', weight: 2 },
     ]);
+  });
+});
+
+describe('whitespace trimming', () => {
+  // values from secret managers, `exec()` output, and pasted CI vars often carry a stray
+  // newline or spaces, so these use overrides to inject exact raw strings
+  it.each([
+    ['url', ' https://example.com/ \n', 'https://example.com/'],
+    ['email', '  a@example.com\n', 'a@example.com'],
+    ['domain', ' example.com ', 'example.com'],
+    ['ip', '\t127.0.0.1\n', '127.0.0.1'],
+    ['port', ' 8080\n', 8080],
+    ['semver', '1.2.3\r\n', '1.2.3'],
+    ['isoDate', ' 2024-01-01 ', '2024-01-01'],
+    ['timeZone', 'Europe/Madrid\n', 'Europe/Madrid'],
+    ['uuid', ' 123e4567-e89b-42d3-a456-426614174000\n', '123e4567-e89b-42d3-a456-426614174000'],
+    ['md5', ' D41D8CD98F00B204E9800998ECF8427E\n', 'd41d8cd98f00b204e9800998ecf8427e'],
+    ['enum(dev, prod)', ' prod\n', 'prod'],
+  ])('trims surrounding whitespace for @type=%s', async (type, raw, expected) => {
+    const g = await loadAndResolve(outdent`
+      # @type=${type}
+      ITEM=
+    `, { overrideValues: { ITEM: raw } });
+    expect(g.configSchema.ITEM.isValid).toBe(true);
+    expect(g.configSchema.ITEM.resolvedValue).toBe(expected);
+  });
+
+  it('treats a whitespace-only value as missing for structured types', async () => {
+    const g = await loadAndResolve(outdent`
+      # @type=url @required
+      REQ=
+      # @type=url
+      OPT=
+    `, { overrideValues: { REQ: '  \n', OPT: ' ' } });
+    expect(g.configSchema.REQ.isValid).toBe(false);
+    expect(g.configSchema.REQ.validationErrors?.[0]?.constructor.name).toBe('EmptyRequiredValueError');
+    expect(g.configSchema.OPT.isValid).toBe(true);
+    expect(g.configSchema.OPT.resolvedValue).toBeUndefined();
+  });
+
+  it.each(['number', 'boolean', 'port', 'enum(a, b)', 'email'])('treats a whitespace-only value as missing for @type=%s', async (type) => {
+    const g = await loadAndResolve(outdent`
+      # @type=${type} @required
+      ITEM=
+    `, { overrideValues: { ITEM: ' \n' } });
+    expect(g.configSchema.ITEM.isValid).toBe(false);
+    expect(g.configSchema.ITEM.validationErrors?.[0]?.constructor.name).toBe('EmptyRequiredValueError');
+  });
+
+  it.each([
+    ['array(number)', '[" "]'],
+    ['array(string(trim=true))', '["a", " "]'],
+    ['record(number)', '{"a":" "}'],
+    ['record(url)', '{"a":"\\n"}'],
+  ])('rejects a nested value that trims to empty (@type=%s, %s)', async (type, raw) => {
+    const g = await loadAndResolve(outdent`
+      # @type=${type}
+      ITEM=
+    `, { overrideValues: { ITEM: raw } });
+    expect(g.configSchema.ITEM.isValid).toBe(false);
+    expect(g.configSchema.ITEM.errors[0]?.message).toContain('Value is empty');
+  });
+
+  describe('string trim option', () => {
+    it('keeps whitespace by default', async () => {
+      const g = await loadAndResolve(outdent`
+        # @type=string
+        ITEM=
+      `, { overrideValues: { ITEM: ' abc \n' } });
+      expect(g.configSchema.ITEM.resolvedValue).toBe(' abc \n');
+    });
+
+    it('trims when trim=true, before other checks', async () => {
+      const g = await loadAndResolve(outdent`
+        # @type=string(trim=true, isLength=3, toUpperCase=true)
+        ITEM=
+      `, { overrideValues: { ITEM: ' abc \n' } });
+      expect(g.configSchema.ITEM.isValid).toBe(true);
+      expect(g.configSchema.ITEM.resolvedValue).toBe('ABC');
+    });
+
+    it('treats a whitespace-only value as missing', async () => {
+      const g = await loadAndResolve(outdent`
+        # @type=string(trim=true) @required
+        ITEM=
+      `, { overrideValues: { ITEM: ' \n' } });
+      expect(g.configSchema.ITEM.isValid).toBe(false);
+      expect(g.configSchema.ITEM.validationErrors?.[0]?.constructor.name).toBe('EmptyRequiredValueError');
+    });
   });
 });

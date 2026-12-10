@@ -186,6 +186,16 @@ function coerceToString(rawVal: any) {
   return _.isString(rawVal) ? rawVal : String(rawVal);
 }
 
+/**
+ * Coerce to string and strip leading/trailing whitespace. Used by structured types (url, email,
+ * uuid, etc) where surrounding whitespace is never meaningful and usually comes from a stray
+ * newline in a secret or a pasted CI value.
+ * A whitespace-only value becomes undefined so it is treated like any other empty value.
+ */
+function coerceToTrimmedString(rawVal: any) {
+  return coerceToString(rawVal).trim() || undefined;
+}
+
 function coerceToNumber(rawVal: any) {
   let numVal!: number;
   if (_.isString(rawVal)) {
@@ -238,6 +248,8 @@ const StringDataType = createEnvGraphDataType(
     // could add allow/deny character lists?
 
     // more stuff?
+    /** removes leading and trailing whitespace (including newlines) */
+    trim?: boolean;
     /** converts to upper case */
     toUpperCase?: boolean;
     /** converts to lower case */
@@ -252,6 +264,11 @@ const StringDataType = createEnvGraphDataType(
       // coerceToString will convert undefined to '', but this code should not even get called when that is the case
       let val = coerceToString(rawVal);
       // should we JSON.stringify objects?
+      if (settings?.trim) {
+        val = val.trim();
+        // a whitespace-only value is treated as empty, so `@required` reports it as missing
+        if (val === '') return undefined;
+      }
       if (settings?.toUpperCase) val = val.toUpperCase();
       if (settings?.toLowerCase) val = val.toLowerCase();
       return val;
@@ -332,6 +349,8 @@ const NumberDataType = createEnvGraphDataType(
     // an integer only when constrained (isInt / precision=0) — coerce() rounds in that case
     coercedType: (settings?.isInt === true || settings?.precision === 0) ? 'int' : 'number',
     coerce(rawVal) {
+      // whitespace-only is treated as empty, like other non-string types
+      if (_.isString(rawVal) && rawVal.trim() === '') return undefined;
       let numVal = coerceToNumber(rawVal);
       if (settings?.coerceToMinMaxRange) {
         if (settings?.min !== undefined) numVal = Math.max(settings?.min, numVal);
@@ -377,6 +396,7 @@ const BooleanDataType = createEnvGraphDataType({
       return val;
     } else if (_.isString(val)) {
       const cleanVal = val.toLowerCase().trim();
+      if (cleanVal === '') return undefined;
       if (['t', 'true', 'yes', 'on', '1'].includes(cleanVal)) return true;
       if (['f', 'false', 'no', 'off', '0'].includes(cleanVal)) return false;
       throw new CoercionError('Unable to coerce string value to boolean');
@@ -469,8 +489,9 @@ const STRICT_URL_TIP = 'This will be an error in the next major version of varlo
  * Keep in step with `checkUrlStructure` in packages/vscode-plugin/src/diagnostics-core.ts
  */
 function checkUrlStructure(val: string, url: URL, opts: { allowNoHost?: boolean }): string | undefined {
-  // the parser strips leading/trailing whitespace and removes tabs and newlines anywhere,
-  // so the value would validate while the raw string (whitespace included) is what gets used
+  // the parser removes tabs and newlines anywhere, so the value would validate while the raw
+  // string (whitespace included) is what gets used. Surrounding whitespace is already trimmed
+  // by `coerce`, so this only catches whitespace inside the value
   // eslint-disable-next-line no-control-regex -- matching control characters is the point
   if (/[\s\x00-\x1f\x7f]/.test(val)) return 'URL must not contain whitespace or control characters';
 
@@ -533,7 +554,8 @@ const UrlDataType = createEnvGraphDataType(
     // A valid, unique, non-routable URL (`.invalid` is reserved, RFC 2606).
     generatePlaceholder: (seed) => `https://${seed}.invalid/`,
     coerce(rawVal) {
-      const val = coerceToString(rawVal);
+      const val = coerceToTrimmedString(rawVal);
+      if (val === undefined) return undefined;
       if (settings?.prependHttps && !hasUrlScheme(val, settings.allowedProtocols)) return `https://${val}`;
       return val;
     },
@@ -715,7 +737,8 @@ const DomainDataType = createEnvGraphDataType(
     // A valid, unique domain at the reserved `.invalid` TLD (RFC 2606).
     generatePlaceholder: (seed) => `${seed}.invalid`,
     coerce(rawVal) {
-      let val = coerceToString(rawVal).trim();
+      let val = coerceToTrimmedString(rawVal);
+      if (val === undefined) return undefined;
       if (settings?.normalize) val = val.toLowerCase();
       return val;
     },
@@ -837,6 +860,8 @@ const EnumDataType = createEnvGraphDataType(
       if (!_.isString(val)) {
         return new CoercionError('Value must be a string, number, or boolean');
       }
+      val = val.trim();
+      if (val === '') return undefined;
       // Exact string member (e.g. enum(dev, prod) + "dev")
       if (enumOptions.includes(val)) return val;
       // process.env / overrideValues are always strings. Schema file values like
@@ -875,7 +900,8 @@ const EmailDataType = createEnvGraphDataType(
     // A valid, unique address at the reserved `.invalid` TLD (RFC 2606).
     generatePlaceholder: (seed) => `${seed}@placeholder.invalid`,
     coerce(rawVal) {
-      let val = coerceToString(rawVal);
+      let val = coerceToTrimmedString(rawVal);
+      if (val === undefined) return undefined;
       if (settings?.normalize) val = val.toLowerCase();
       return val;
     },
@@ -911,7 +937,8 @@ const IpAddressDataType = createEnvGraphDataType(
     icon: 'iconoir:ip-address-tag',
     typeDescription: 'ip v4 or v6 address',
     coerce(rawVal) {
-      let val = coerceToString(rawVal);
+      let val = coerceToTrimmedString(rawVal);
+      if (val === undefined) return undefined;
       if (settings?.normalize) val = val.toLowerCase();
       return val;
     },
@@ -936,6 +963,8 @@ const PortDataType = createEnvGraphDataType(
     coercedType: 'int',
     coerce(rawVal) {
       if (_.isString(rawVal)) {
+        rawVal = rawVal.trim();
+        if (rawVal === '') return undefined;
         if (rawVal.includes('.')) throw new CoercionError('Port number must be an integer');
         if (rawVal.includes('e')) throw new CoercionError('Port number should be an integer, not in exponential notation');
       }
@@ -968,6 +997,7 @@ const SemverDataType = createEnvGraphDataType(
     name: 'semver',
     icon: 'simple-icons:semver',
     typeDescription: 'semantic version string',
+    coerce: coerceToTrimmedString,
     validate(val) {
       const result = SEMVER_REGEX.test(val);
       if (result) return true;
@@ -982,6 +1012,7 @@ const IsoDateDataType = createEnvGraphDataType({
   name: 'isoDate',
   icon: 'formkit:datetime',
   typeDescription: 'ISO 8601 date string with optional time and milliseconds',
+  coerce: coerceToTrimmedString,
   validate(val) {
     // could add options for dateonly, time only, etc...
     const result = ISO_DATE_REGEX.test(val);
@@ -1031,6 +1062,7 @@ const TimeZoneDataType = createEnvGraphDataType({
   name: 'timeZone',
   icon: 'mdi:map-clock-outline',
   typeDescription: 'IANA time zone name (e.g. `Europe/Madrid`)',
+  coerce: coerceToTrimmedString,
   validate(val) {
     const error = checkTimeZoneName(val);
     return error ? new ValidationError(error) : true;
@@ -1057,6 +1089,7 @@ const UuidDataType = createEnvGraphDataType(
       const version = settings?.version ?? 4;
       return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${version}${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
     },
+    coerce: coerceToTrimmedString,
     validate(val) {
       if (settings?.version !== undefined) {
         // settings are runtime data, so guard against non-numbers (e.g. `version=true` would coerce to 1)
@@ -1083,7 +1116,7 @@ const Md5DataType = createEnvGraphDataType({
   generatePlaceholder: (seed) => hexFromSeed(seed).slice(0, 32),
   coerce(rawVal) {
     // Accept uppercase hex (common from tools) and normalize like typical hash handling
-    return coerceToString(rawVal).toLowerCase();
+    return coerceToTrimmedString(rawVal)?.toLowerCase();
   },
   validate(val) {
     const result = MD5_REGEX.test(val);
@@ -1260,6 +1293,8 @@ const ArrayDataType = createEnvGraphDataType((settings?: ArrayDataTypeSettings) 
         try {
           const result = element.coerce(arr[i]);
           if (result instanceof Error) throw result;
+          // an element that coerces to missing (e.g. whitespace-only) is not a valid element
+          if (result === undefined) throw new CoercionError('Value is empty');
           coerced.push(result);
         } catch (err) {
           elementErrors.push(`[${i}] ${(err as Error).message}`);
@@ -1391,6 +1426,8 @@ const RecordDataType = createEnvGraphDataType((settings?: RecordDataTypeSettings
         try {
           const result = valuesType.coerce(value);
           if (result instanceof Error) throw result;
+          // a value that coerces to missing (e.g. whitespace-only) would be dropped on serialization
+          if (result === undefined) throw new CoercionError('Value is empty');
           coerced[key] = result;
         } catch (err) {
           valueErrors.push(`"${key}" ${(err as Error).message}`);
@@ -1429,6 +1466,12 @@ const RecordDataType = createEnvGraphDataType((settings?: RecordDataTypeSettings
           try {
             const coercedKey = keysType.coerce(key);
             if (coercedKey instanceof Error) throw coercedKey;
+            if (coercedKey === undefined) throw new ValidationError('Key is empty');
+            // keys are stored as written, so a key that coercion would change (trimmed,
+            // case-converted) would pass validation but not match lookups by the valid key
+            if (_.isString(coercedKey) && coercedKey !== key) {
+              throw new ValidationError(`Key must be written exactly as "${coercedKey}"`);
+            }
             keyErrors = await runNestedValidate(keysType, coercedKey);
           } catch (err) {
             keyErrors = [err instanceof ValidationError ? err : new ValidationError((err as Error).message)];
