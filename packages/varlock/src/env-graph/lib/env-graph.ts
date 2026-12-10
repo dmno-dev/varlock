@@ -44,7 +44,9 @@ import {
 import { BUILT_IN_TRANSFORM_SCHEMES } from '../../proxy/request-transform';
 import { parseDuration } from '../../lib/duration';
 import { hashEnvSourceContents } from '../../lib/env-source-fingerprint';
-import { MIN_SENSITIVE_VALUE_LENGTH, SHORT_SENSITIVE_VALUE_LENGTH, collectLeaves } from '../../lib/sensitive-value';
+import {
+  MIN_SENSITIVE_VALUE_LENGTH, SHORT_SENSITIVE_VALUE_LENGTH, collectLeaves, scrubSensitiveStringsFromError,
+} from '../../lib/sensitive-value';
 import { markItemResolutionStarted, markItemResolutionFinished } from './pending-resolutions';
 
 /**
@@ -826,6 +828,10 @@ export class EnvGraph {
     await this.getRootDec('injectUndefinedAsEmpty')?.resolve();
     await this.getRootDec('proxyConfig')?.resolve();
     await Promise.all(this.getRootDecFns('proxy').map(async (d) => d.resolve()));
+
+    // root decorator execute() errors are recorded after their deps resolved, so the
+    // scrub at the end of resolveEnvValues() has not seen them yet
+    this.scrubSensitiveValuesFromErrors();
   }
 
   /**
@@ -1021,6 +1027,61 @@ export class EnvGraph {
     });
     await deferred;
     this.checkForSensitiveValuesInsideNonSensitiveOnes();
+    this.scrubSensitiveValuesFromErrors();
+  }
+
+  /**
+   * Every resolved sensitive string that runtime redaction would register.
+   * Mirrors what resetRedactionMap registers: every string leaf, plus the serialized
+   * form of a composite - so an array(number) with no redactable leaves still has its
+   * joined "3000,3001" in the map. Values below MIN_SENSITIVE_VALUE_LENGTH are skipped.
+   */
+  private collectRedactableSensitiveStrings(): Array<{ key: string, str: string }> {
+    const sensitiveStrings: Array<{ key: string, str: string }> = [];
+    for (const itemKey in this.configSchema) {
+      const item = this.configSchema[itemKey];
+      if (!item.isSensitive) continue;
+      const candidates = collectLeaves(item.resolvedValue).redactable;
+      if (typeof item.resolvedValue === 'object' && item.resolvedValue !== null && item.resolvedEnvStringValue) {
+        candidates.push(item.resolvedEnvStringValue);
+      }
+      for (const str of candidates) {
+        if (str.length >= MIN_SENSITIVE_VALUE_LENGTH) sensitiveStrings.push({ key: itemKey, str });
+      }
+    }
+    return sensitiveStrings;
+  }
+
+  /**
+   * Redact resolved sensitive values from errors raised while resolving.
+   *
+   * Resolver and root decorator errors are where plugins forward text from an underlying
+   * library, and that text can echo a credential back (e.g. Node's fetch rejecting a
+   * malformed auth header prints the whole header value). Those messages are printed to
+   * the terminal and CI logs and included in json output, so rather than rely on every
+   * plugin to sanitize its own errors, scrub them here once values are known.
+   *
+   * Only ResolutionErrors are scrubbed: schema and validation diagnostics are written by
+   * varlock itself and may name a value on purpose (e.g. the guessed VARLOCK_ENV warning).
+   * The same values runtime redaction masks are scrubbed (see collectRedactableSensitiveStrings).
+   * Safe to call repeatedly.
+   */
+  scrubSensitiveValuesFromErrors() {
+    const sensitiveStrings = this.collectRedactableSensitiveStrings().map(({ str }) => str);
+    if (!sensitiveStrings.length) return;
+    const resolutionErrors = new Set<Error>();
+    for (const source of this.sortedDataSources) {
+      for (const dec of source.rootDecorators) {
+        for (const err of dec._errors) {
+          if (err instanceof ResolutionError) resolutionErrors.add(err);
+        }
+      }
+    }
+    for (const itemKey in this.configSchema) {
+      const resErr = this.configSchema[itemKey].resolutionError;
+      if (resErr) resolutionErrors.add(resErr);
+    }
+    for (const err of resolutionErrors) scrubSensitiveStringsFromError(err, sensitiveStrings);
   }
 
   /**
@@ -1047,21 +1108,7 @@ export class EnvGraph {
    * their own.
    */
   private checkForSensitiveValuesInsideNonSensitiveOnes() {
-    const sensitiveStrings: Array<{ key: string, str: string }> = [];
-    for (const itemKey in this.configSchema) {
-      const item = this.configSchema[itemKey];
-      if (!item.isSensitive) continue;
-      // mirrors what resetRedactionMap registers: every string leaf, plus the serialized
-      // form of a composite - so an array(number) with no redactable leaves still has its
-      // joined "3000,3001" in the map
-      const candidates = collectLeaves(item.resolvedValue).redactable;
-      if (typeof item.resolvedValue === 'object' && item.resolvedValue !== null && item.resolvedEnvStringValue) {
-        candidates.push(item.resolvedEnvStringValue);
-      }
-      for (const str of candidates) {
-        if (str.length >= MIN_SENSITIVE_VALUE_LENGTH) sensitiveStrings.push({ key: itemKey, str });
-      }
-    }
+    const sensitiveStrings = this.collectRedactableSensitiveStrings();
     if (!sensitiveStrings.length) return;
 
     for (const itemKey in this.configSchema) {

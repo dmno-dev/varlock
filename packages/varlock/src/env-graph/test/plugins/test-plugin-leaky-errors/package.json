@@ -1,0 +1,10 @@
+{
+  "name": "@varlock/test-plugin-leaky-errors",
+  "private": true,
+  "description": "plugin used in automated tests - throws errors that echo its credential",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    "./plugin": "./plugin.js"
+  }
+}
