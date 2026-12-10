@@ -489,4 +489,99 @@ describe('VARLOCK_* builtin variables', () => {
       expect(r.warnings).toEqual([]);
     });
   });
+
+  describe('getSerializedGraph builtinInputs', () => {
+    async function serializeSchema(
+      envFile: string,
+      processEnv: Record<string, string>,
+      overrideValues: Record<string, string> = {},
+      filterKeys?: Set<string>,
+    ) {
+      const g = new EnvGraph();
+      g.processEnvOverride = processEnv;
+      g.overrideValues = overrideValues;
+      await g.setRootDataSource(new DotEnvFileDataSource('.env.schema', { overrideContents: envFile }));
+      await g.finishLoad();
+      await g.resolveEnvValues();
+      return g.getSerializedGraph(filterKeys ? { filterKeys } : undefined);
+    }
+
+    test('records hashed env-derived builtins resolved via builtin resolvers', async () => {
+      const { hashBuiltinDriftValue } = await import('../../lib/builtin-env-values');
+      const blob = await serializeSchema(
+        'CI_MODE=$VARLOCK_IS_CI\nAPP_ENV=$VARLOCK_ENV\nRUNTIME=$VARLOCK_RUNTIME\nOS=$VARLOCK_OS',
+        { CI: 'true' },
+      );
+      expect(blob.builtinInputs).toEqual({
+        VARLOCK_IS_CI: hashBuiltinDriftValue(true),
+        VARLOCK_ENV: hashBuiltinDriftValue('preview'),
+      });
+    });
+
+    test('records empty builtin declarations and hashes @internal builtin values without leaking plaintext', async () => {
+      const { hashBuiltinDriftValue } = await import('../../lib/builtin-env-values');
+      const blob = await serializeSchema(
+        outdent`
+          # @internal
+          VARLOCK_IS_CI=
+          # @internal
+          VARLOCK_REPO=
+          CI_MODE=$VARLOCK_IS_CI
+        `,
+        {
+          CI: 'true',
+          GITHUB_ACTIONS: 'true',
+          GITHUB_REPOSITORY: 'private-org/secret-repo',
+        },
+      );
+      expect(blob.config).not.toHaveProperty('VARLOCK_IS_CI');
+      expect(blob.config).not.toHaveProperty('VARLOCK_REPO');
+      expect(blob.internalKeys).toEqual(['VARLOCK_IS_CI', 'VARLOCK_REPO']);
+      expect(blob.builtinInputs).toEqual({
+        VARLOCK_IS_CI: hashBuiltinDriftValue(true),
+        VARLOCK_REPO: hashBuiltinDriftValue('private-org/secret-repo'),
+      });
+      expect(JSON.stringify(blob)).not.toContain('private-org/secret-repo');
+    });
+
+    test('omits builtinInputs for schema-overridden (truthy or falsy) or process.env-overridden builtins', async () => {
+      const staticTrue = await serializeSchema(
+        'VARLOCK_IS_CI=true\nCI_MODE=$VARLOCK_IS_CI',
+        { CI: 'false' },
+      );
+      expect(staticTrue.builtinInputs).toBeUndefined();
+
+      const staticFalse = await serializeSchema(
+        'VARLOCK_IS_CI=false\nCI_MODE=$VARLOCK_IS_CI',
+        { CI: 'true' },
+      );
+      expect(staticFalse.builtinInputs).toBeUndefined();
+
+      const envOverride = await serializeSchema(
+        'CI_MODE=$VARLOCK_IS_CI',
+        { CI: 'false' },
+        { VARLOCK_IS_CI: 'true' },
+      );
+      expect(envOverride.builtinInputs).toBeUndefined();
+    });
+
+    test('scopes filtered builtinInputs to selected items and root decorators', async () => {
+      const { hashBuiltinDriftValue } = await import('../../lib/builtin-env-values');
+      const schema = outdent`
+        # @currentEnv=$VARLOCK_ENV
+        # ---
+        PUBLIC_VAR=hello
+        CI_MODE=$VARLOCK_IS_CI
+      `;
+      const filteredPublic = await serializeSchema(schema, { CI: 'true' }, {}, new Set(['PUBLIC_VAR']));
+      expect(filteredPublic.builtinInputs).toEqual({
+        VARLOCK_ENV: hashBuiltinDriftValue('preview'),
+      });
+    });
+
+    test('omits builtinInputs when no builtins are referenced', async () => {
+      const blob = await serializeSchema('FOO=bar', { CI: 'true' });
+      expect(blob.builtinInputs).toBeUndefined();
+    });
+  });
 });

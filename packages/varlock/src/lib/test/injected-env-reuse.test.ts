@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { evaluateInjectedEnvReuse, USE_INJECTED_ENV_VAR } from '../injected-env-reuse';
+import { hashBuiltinDriftValue } from '../builtin-env-values';
 import { encryptEnvBlobSync, generateEncryptionKeyHex } from '../../runtime/crypto';
 import { hashEnvSourceContents } from '../env-source-fingerprint';
 
@@ -378,6 +379,160 @@ describe('evaluateInjectedEnvReuse', () => {
           cwd: tempDir,
         });
         expect(drifted.reuse).toBe(false);
+      });
+
+      test('internalKeys reuses when absent from preInjectionEnv and drifts when set', () => {
+        const blob = makeBlob({ internalKeys: ['TEST_PORT'] });
+        const clean = evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: blob },
+          preInjectionEnv: { FOO: 'foo-val' },
+          cwd: tempDir,
+        });
+        expect(clean.reuse).toBe(true);
+
+        const setInChild = evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: blob },
+          preInjectionEnv: { FOO: 'foo-val', TEST_PORT: '7001' },
+          cwd: tempDir,
+        });
+        expect(setInChild).toMatchObject({
+          reuse: false,
+          reason: expect.stringContaining('TEST_PORT'),
+        });
+
+        const setEmptyInChild = evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: blob },
+          preInjectionEnv: { FOO: 'foo-val', TEST_PORT: '' },
+          cwd: tempDir,
+        });
+        expect(setEmptyInChild).toMatchObject({
+          reuse: false,
+          reason: expect.stringContaining('TEST_PORT'),
+        });
+      });
+
+      test('builtinInputs detects CI and test-environment drift in both directions', () => {
+        const notCiBlob = makeBlob({
+          config: {
+            VARLOCK_IS_CI: { value: false, isSensitive: false },
+            CI_MODE: { value: false, isSensitive: false },
+          },
+          builtinInputs: { VARLOCK_IS_CI: hashBuiltinDriftValue(false) },
+        });
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: notCiBlob },
+          preInjectionEnv: { CI: 'false', VARLOCK_IS_CI: 'false', CI_MODE: 'false' },
+          cwd: tempDir,
+        }).reuse).toBe(true);
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: notCiBlob },
+          preInjectionEnv: { CI: 'true', VARLOCK_IS_CI: 'false', CI_MODE: 'false' },
+          cwd: tempDir,
+        })).toMatchObject({ reuse: false, reason: expect.stringContaining('VARLOCK_IS_CI') });
+
+        const ciBlob = makeBlob({
+          config: {
+            VARLOCK_IS_CI: { value: true, isSensitive: false },
+            CI_MODE: { value: true, isSensitive: false },
+          },
+          builtinInputs: { VARLOCK_IS_CI: hashBuiltinDriftValue(true) },
+        });
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: ciBlob },
+          preInjectionEnv: { CI: 'true', VARLOCK_IS_CI: 'true', CI_MODE: 'true' },
+          cwd: tempDir,
+        }).reuse).toBe(true);
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: ciBlob },
+          preInjectionEnv: {
+            CI: 'false', GITHUB_ACTIONS: 'true', VARLOCK_IS_CI: 'true', CI_MODE: 'true',
+          },
+          cwd: tempDir,
+        })).toMatchObject({ reuse: false, reason: expect.stringContaining('VARLOCK_IS_CI') });
+
+        const envBlob = makeBlob({
+          config: {
+            VARLOCK_ENV: { value: 'development', isSensitive: false },
+          },
+          builtinInputs: { VARLOCK_ENV: hashBuiltinDriftValue('development') },
+        });
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: envBlob },
+          preInjectionEnv: { VITEST: 'true', VARLOCK_ENV: 'development' },
+          cwd: tempDir,
+        })).toMatchObject({ reuse: false, reason: expect.stringContaining('VARLOCK_ENV') });
+      });
+
+      test('builtinInputs ignores unchanged parent-injected schema echoes', () => {
+        // Parent schema defined NODE_ENV=test statically while ambient NODE_ENV was unset,
+        // so VARLOCK_ENV resolved to development. The parent echo NODE_ENV=test must not
+        // falsely trip builtin drift detection.
+        const blob = makeBlob({
+          config: {
+            NODE_ENV: { value: 'test', isSensitive: false },
+            VARLOCK_ENV: { value: 'development', isSensitive: false },
+          },
+          overrideKeys: [],
+          builtinInputs: { VARLOCK_ENV: hashBuiltinDriftValue('development') },
+        });
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: blob },
+          preInjectionEnv: { NODE_ENV: 'test', VARLOCK_ENV: 'development' },
+          cwd: tempDir,
+        }).reuse).toBe(true);
+      });
+
+      test('builtinInputs tracks VARLOCK_BRANCH transitions without spawning git', () => {
+        const localBranchBlob = makeBlob({
+          config: { VARLOCK_BRANCH: { value: 'main', isSensitive: false } },
+          builtinInputs: { VARLOCK_BRANCH: hashBuiltinDriftValue(false) },
+        });
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: localBranchBlob },
+          preInjectionEnv: { CI: 'false', VARLOCK_BRANCH: 'main' },
+          cwd: tempDir,
+        }).reuse).toBe(true);
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: localBranchBlob },
+          preInjectionEnv: { CI: 'true', VARLOCK_BRANCH: 'main' },
+          cwd: tempDir,
+        })).toMatchObject({ reuse: false, reason: expect.stringContaining('VARLOCK_BRANCH') });
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: localBranchBlob },
+          preInjectionEnv: {
+            GITHUB_ACTIONS: 'true',
+            GITHUB_REF: 'refs/heads/release',
+            VARLOCK_BRANCH: 'main',
+          },
+          cwd: tempDir,
+        })).toMatchObject({ reuse: false, reason: expect.stringContaining('VARLOCK_BRANCH') });
+      });
+
+      test('internalKeys ignores prototype property names and stripped internal keys are removed from overrideKeys', () => {
+        const protoBlob = makeBlob({ internalKeys: ['toString', 'constructor'] });
+        expect(evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: protoBlob },
+          preInjectionEnv: { FOO: 'foo-val' },
+          cwd: tempDir,
+        }).reuse).toBe(true);
+
+        const inspectionBlob = makeBlob({
+          overrideKeys: ['FOO', 'SECRET_ZERO'],
+          internalKeys: ['SECRET_ZERO'],
+          config: {
+            FOO: { value: 'foo-val', isSensitive: false },
+            SECRET_ZERO: { value: 'internal-val', isSensitive: false, isInternal: true },
+          },
+        });
+        const forced = evaluateInjectedEnvReuse({
+          env: { __VARLOCK_ENV: inspectionBlob, [USE_INJECTED_ENV_VAR]: '1' },
+          cwd: tempDir,
+        });
+        expect(forced.reuse).toBe(true);
+        if (forced.reuse) {
+          expect(forced.blobJson).not.toContain('SECRET_ZERO');
+          expect(forced.parsedEnv.overrideKeys).toEqual(['FOO']);
+        }
       });
     });
 

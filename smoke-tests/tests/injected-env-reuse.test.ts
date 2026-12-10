@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import { join } from 'node:path';
 import { varlockRun, runVarlock, VARLOCK_CLI } from '../helpers/run-varlock.js';
 
@@ -328,6 +329,198 @@ describe('auto-load reuse of injected env blob', () => {
       });
       expect(result.exitCode).not.toBe(0);
       expect(result.output).toContain('no __VARLOCK_ENV blob');
+    });
+  });
+
+  describe('@internal and builtin CI input drift under varlock run', () => {
+    function buildCleanEnv(extraEnv: Record<string, string>) {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        DEBUG: 'varlock:auto-load',
+        ...extraEnv,
+      };
+      for (const key of [
+        '__VARLOCK_ENV',
+        '_VARLOCK_ENV_KEY',
+        '_VARLOCK_USE_INJECTED_ENV',
+        'TEST_PORT',
+        'SERVICE_URL',
+        'CI_MODE',
+        'VARLOCK_IS_CI',
+        'GITHUB_ACTIONS',
+        'CONTINUOUS_INTEGRATION',
+        'BUILD_ID',
+        'BUILD_NUMBER',
+        'RUN_ID',
+      ]) {
+        if (!(key in extraEnv)) delete env[key];
+      }
+      return env as NodeJS.ProcessEnv;
+    }
+
+    function withDriftFixture(
+      schema: string,
+      fn: (
+        dir: string,
+        runWrapped: (env: Record<string, string>, runArgs?: Array<string>) => { exitCode: number, output: string },
+      ) => void,
+    ) {
+      const dir = fs.mkdtempSync(join(SCENARIO_DIR, '.tmp-drift-'));
+      try {
+        fs.writeFileSync(join(dir, '.env.schema'), schema);
+        fs.writeFileSync(join(dir, 'check.mjs'), [
+          'if (process.env.SET_PORT) process.env.TEST_PORT = process.env.SET_PORT;',
+          'if (process.env.SET_CI) process.env.CI = process.env.SET_CI;',
+          "await import('varlock/auto-load');",
+          "console.log('SERVICE_URL=' + process.env.SERVICE_URL + ' CI_MODE=' + process.env.CI_MODE);",
+        ].join('\n'));
+        const runWrapped = (extraEnv: Record<string, string>, runArgs: Array<string> = []) => {
+          const result = spawnSync(
+            process.execPath,
+            [VARLOCK_CLI, 'run', ...runArgs, '--', process.execPath, 'check.mjs'],
+            { cwd: dir, env: buildCleanEnv(extraEnv), encoding: 'utf-8' },
+          );
+          return {
+            exitCode: result.status ?? 1,
+            output: (result.stdout ?? '') + (result.stderr ?? ''),
+          };
+        };
+        fn(dir, runWrapped);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    const DRIFT_SCHEMA = `# @defaultSensitive=false
+# ---
+# @internal
+TEST_PORT=7000
+SERVICE_URL=http://localhost:\${TEST_PORT}
+CI_MODE=$VARLOCK_IS_CI
+`;
+
+    test('reuses when child leaves @internal and CI inputs unchanged, without placing internal values in the blob', () => {
+      withDriftFixture(DRIFT_SCHEMA, (dir, runWrapped) => {
+        const res = runWrapped({ CI: 'false' });
+        expect(res.exitCode).toBe(0);
+        expect(res.output).toContain(REUSED_MSG);
+        expect(res.output).toContain('SERVICE_URL=http://localhost:7000 CI_MODE=false');
+
+        // Verify the parent blob never carries the @internal value
+        const probe = spawnSync(
+          process.execPath,
+          [VARLOCK_CLI, 'run', '--', process.execPath, '-e', 'process.stdout.write(process.env.__VARLOCK_ENV || "")'],
+          { cwd: dir, env: buildCleanEnv({ CI: 'false' }), encoding: 'utf-8' },
+        );
+        expect(probe.status).toBe(0);
+        const blob = JSON.parse(probe.stdout);
+        expect(blob.config).not.toHaveProperty('TEST_PORT');
+        expect(blob.internalKeys).toEqual(['TEST_PORT']);
+      });
+    });
+
+    test('child setting an @internal input triggers fallback and honors the new value (auto and forced)', () => {
+      withDriftFixture(DRIFT_SCHEMA, (_dir, runWrapped) => {
+        const autoRes = runWrapped({ CI: 'false', SET_PORT: '7001' });
+        expect(autoRes.exitCode).toBe(0);
+        expect(autoRes.output).toContain(RESOLVED_MSG);
+        expect(autoRes.output).toContain('SERVICE_URL=http://localhost:7001 CI_MODE=false');
+
+        const forcedRes = runWrapped({ CI: 'false', SET_PORT: '7001', _VARLOCK_USE_INJECTED_ENV: '0' });
+        expect(forcedRes.exitCode).toBe(0);
+        expect(forcedRes.output).toContain(RESOLVED_MSG);
+        expect(forcedRes.output).toContain('SERVICE_URL=http://localhost:7001 CI_MODE=false');
+      });
+    });
+
+    test('child changing CI triggers fallback and honors the new value in both directions (auto and forced)', () => {
+      withDriftFixture(DRIFT_SCHEMA, (_dir, runWrapped) => {
+        const trueToFalse = runWrapped({ CI: 'true', SET_CI: 'false' });
+        expect(trueToFalse.exitCode).toBe(0);
+        expect(trueToFalse.output).toContain(RESOLVED_MSG);
+        expect(trueToFalse.output).toContain('SERVICE_URL=http://localhost:7000 CI_MODE=false');
+
+        const falseToTrue = runWrapped({ CI: 'false', SET_CI: 'true' });
+        expect(falseToTrue.exitCode).toBe(0);
+        expect(falseToTrue.output).toContain(RESOLVED_MSG);
+        expect(falseToTrue.output).toContain('SERVICE_URL=http://localhost:7000 CI_MODE=true');
+
+        const falseToTrueForced = runWrapped({ CI: 'false', SET_CI: 'true', _VARLOCK_USE_INJECTED_ENV: '0' });
+        expect(falseToTrueForced.exitCode).toBe(0);
+        expect(falseToTrueForced.output).toContain(RESOLVED_MSG);
+        expect(falseToTrueForced.output).toContain('SERVICE_URL=http://localhost:7000 CI_MODE=true');
+      });
+    });
+
+    test('child changing @internal or CI under an encrypted blob re-resolves cleanly', () => {
+      const encryptedSchema = `# @defaultSensitive=false
+# @encryptInjectedEnv=true
+# ---
+# @internal
+TEST_PORT=7000
+SERVICE_URL=http://localhost:\${TEST_PORT}
+CI_MODE=$VARLOCK_IS_CI
+`;
+      withDriftFixture(encryptedSchema, (dir, runWrapped) => {
+        // 1. `--inject blob` emits an encrypted __VARLOCK_ENV (varlock:v1:...)
+        const blobProbe = spawnSync(
+          process.execPath,
+          [
+            VARLOCK_CLI,
+            'run',
+            '--inject',
+            'blob',
+            '--',
+            process.execPath,
+            '-e',
+            'process.stdout.write(process.env.__VARLOCK_ENV || "")',
+          ],
+          { cwd: dir, env: buildCleanEnv({ CI: 'false' }), encoding: 'utf-8' },
+        );
+        expect(blobProbe.status).toBe(0);
+        expect(blobProbe.stdout.startsWith('varlock:v1:')).toBe(true);
+
+        const portRes = runWrapped({ CI: 'false', SET_PORT: '7001' }, ['--inject', 'blob']);
+        expect(portRes.exitCode).toBe(0);
+        expect(portRes.output).toContain(RESOLVED_MSG);
+        expect(portRes.output).toContain('SERVICE_URL=http://localhost:7001 CI_MODE=false');
+
+        const ciRes = runWrapped({ CI: 'false', SET_CI: 'true' }, ['--inject', 'blob']);
+        expect(ciRes.exitCode).toBe(0);
+        expect(ciRes.output).toContain(RESOLVED_MSG);
+        expect(ciRes.output).toContain('SERVICE_URL=http://localhost:7000 CI_MODE=true');
+
+        // 2. Parent `auto-load` leaves BOTH encrypted __VARLOCK_ENV and injected individual
+        // vars in process.env, so child fallback must decrypt the blob to strip parent echoes.
+        fs.writeFileSync(join(dir, 'parent.mjs'), [
+          "import { spawnSync } from 'node:child_process';",
+          "await import('varlock/auto-load');",
+          "if (!process.env.__VARLOCK_ENV?.startsWith('varlock:v1:')) throw new Error('expected encrypted blob');",
+          "if (process.env.SERVICE_URL !== 'http://localhost:7000') throw new Error('expected injected parent var');",
+          "const child = spawnSync(process.execPath, ['check.mjs'], { env: process.env, encoding: 'utf-8' });",
+          'process.stdout.write(child.stdout || "");',
+          'process.stderr.write(child.stderr || "");',
+          'process.exit(child.status ?? 1);',
+        ].join('\n'));
+
+        const nestedPort = spawnSync(process.execPath, ['parent.mjs'], {
+          cwd: dir, env: buildCleanEnv({ CI: 'false', SET_PORT: '7001' }), encoding: 'utf-8',
+        });
+        const nestedPortOut = (nestedPort.stdout ?? '') + (nestedPort.stderr ?? '');
+        expect(nestedPort.status).toBe(0);
+        expect(nestedPortOut).toContain(RESOLVED_MSG);
+        expect(nestedPortOut).not.toContain(REUSED_MSG);
+        expect(nestedPort.stdout).toContain('SERVICE_URL=http://localhost:7001 CI_MODE=false');
+
+        const nestedCi = spawnSync(process.execPath, ['parent.mjs'], {
+          cwd: dir, env: buildCleanEnv({ CI: 'false', SET_CI: 'true' }), encoding: 'utf-8',
+        });
+        const nestedCiOut = (nestedCi.stdout ?? '') + (nestedCi.stderr ?? '');
+        expect(nestedCi.status).toBe(0);
+        expect(nestedCiOut).toContain(RESOLVED_MSG);
+        expect(nestedCiOut).not.toContain(REUSED_MSG);
+        expect(nestedCi.stdout).toContain('SERVICE_URL=http://localhost:7000 CI_MODE=true');
+      });
     });
   });
 });

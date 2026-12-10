@@ -200,6 +200,8 @@ export function getFrozenBundlePayload(): FrozenBundlePayload {
   // agree on it
   const freezeId = createHash('sha256').update(rawEnv).digest('hex').slice(0, 16);
   delete graph.injectedAtBuild;
+  delete graph.internalKeys;
+  delete graph.builtinInputs;
   graph.frozen = true;
   graph.overrideKeys = [];
   graph.freezeId = freezeId;

@@ -29,6 +29,7 @@ import { VARLOCK_VERSION_ID } from '../../lib/varlock-version';
 import { BUILTIN_VARS, isBuiltinVar } from './builtin-vars';
 import { isVarlockReservedKey } from './reserved-vars';
 import { normalizeOverrideKeys } from '../../lib/injected-env-provenance';
+import { getEnvDerivedBuiltinDriftValue, hashBuiltinDriftValue } from '../../lib/builtin-env-values';
 import { generateProxyPlaceholderForItem } from '../../proxy/placeholder';
 import {
   PROXY_APPROVAL_EACH_VALUES, REMOVED_PROXY_RULE_OPTIONS,
@@ -179,6 +180,20 @@ export type SerializedEnvGraph = {
   }>;
   /** Keys that were genuine process.env overrides at this invocation, so nested varlock invocations re-apply exactly those (and nothing else) as overrides. */
   overrideKeys?: Array<string>;
+  /**
+   * Names of `@internal` schema items (keys only, never values). `varlock run` strips
+   * internal keys from the child environment, so if one appears in the ambient env later
+   * (for example set by a test setup script before `varlock/auto-load`), automatic blob
+   * reuse detects the drift and re-resolves. Omitted when there are no internal items.
+   */
+  internalKeys?: Array<string>;
+  /**
+   * Hashed snapshots of env-derived builtin `VARLOCK_*` values (such as `VARLOCK_IS_CI`
+   * and `VARLOCK_ENV`) that resolved through their builtin resolvers rather than an
+   * explicit schema value or process.env override. Lets automatic blob reuse detect
+   * changes to ambient inputs like `CI` or `NODE_ENV` without storing raw values.
+   */
+  builtinInputs?: Record<string, string>;
   /**
    * true = this payload was resolved at BUILD time and baked into build output. Set only
    * by the integration injection preludes, never by the graph serializer. It lives INSIDE
@@ -1315,6 +1330,20 @@ export class EnvGraph {
         .map((fullPath) => path.relative(this.basePath ?? '', fullPath))
         .sort();
     }
+    let filterScope: Set<string> | undefined;
+    if (opts?.filterKeys) {
+      const rootDepSeeds = new Set<string>(opts.filterKeys);
+      for (const source of this.sortedDataSources) {
+        if (source._envFlagKey) rootDepSeeds.add(source._envFlagKey);
+        for (const dec of source.rootDecorators) {
+          for (const dep of dec.decValueResolver?.deps ?? []) rootDepSeeds.add(dep);
+        }
+      }
+      filterScope = this.expandKeysWithTransitiveDeps(rootDepSeeds);
+    }
+    const internalKeys: Array<string> = [];
+    const builtinInputs: Record<string, string> = {};
+
     for (const itemKey of this.sortedConfigKeys) {
       // _VARLOCK_* keys configure varlock's own behavior and must never land in the blob:
       // e.g. _VARLOCK_ENV_KEY encrypts the blob itself (the runtime already has it via
@@ -1322,10 +1351,25 @@ export class EnvGraph {
       // reserved prefix so any current/future infra var is excluded automatically.
       if (isVarlockReservedKey(itemKey)) continue;
       const item = this.configSchema[itemKey];
+      // Record hashed env-derived builtin snapshots when the builtin resolver actually
+      // produced the value (not a schema static value or explicit process.env override),
+      // even if the builtin item was marked @internal.
+      if (
+        item.isBuiltin
+        && !item.isOverridden
+        && !item.activeValueDef?.source
+        && (!filterScope || filterScope.has(itemKey))
+      ) {
+        const driftVal = getEnvDerivedBuiltinDriftValue(itemKey, this.ciEnvInfo, this.processEnvForBuiltins);
+        if (driftVal !== undefined) builtinInputs[itemKey] = hashBuiltinDriftValue(driftVal);
+      }
       // @internal items are never injected into the app, so the blob (delivered to the app
       // process via __VARLOCK_ENV) must exclude them entirely. Inspection callers
       // (e.g. `load --format json-full`) opt in via includeInternal to show them, flagged.
-      if (item.isInternal && !opts?.includeInternal) continue;
+      if (item.isInternal && !opts?.includeInternal) {
+        if (!filterScope || filterScope.has(itemKey)) internalKeys.push(itemKey);
+        continue;
+      }
       // when set (e.g. via the CLI `--filter` flag), only include selected keys
       if (opts?.filterKeys && !opts.filterKeys.has(itemKey)) continue;
       // raw pre-coercion form of a process.env override, when it differs from the
@@ -1364,9 +1408,12 @@ export class EnvGraph {
     serializedGraph.overrideKeys = normalizeOverrideKeys(
       Object.keys(this.overrideValues).filter(
         (k) => k in this.configSchema && !isVarlockReservedKey(k)
+          && (!this.configSchema[k].isInternal || !!opts?.includeInternal)
           && (!opts?.filterKeys || opts.filterKeys.has(k)),
       ),
     );
+    if (internalKeys.length > 0) serializedGraph.internalKeys = internalKeys;
+    if (Object.keys(builtinInputs).length > 0) serializedGraph.builtinInputs = builtinInputs;
 
     // expose a few root level settings
     const redactSetting = parseRedactSetting(this.getRedactRootDec()?.resolvedValue);
