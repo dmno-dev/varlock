@@ -924,6 +924,21 @@ describe('per-item @sensitive={preventLeaks=false}', () => {
     ]);
   });
 
+  // the sensitive-value-inside check only finds the secret as-is in the text, so a
+  // percent-encoded copy has to be reported here or it would get no warning at all
+  test('a percent-encoded sensitive password in a public URL still warns', async () => {
+    const g = await loadSchema(outdent`
+      # @defaultRequired=false
+      # ---
+      # @sensitive
+      DB_PASSWORD="sup3r@secretpass"
+
+      # @public
+      DATABASE_URL=postgres://user:sup3r%40secretpass@host/db
+    `);
+    expect(g.configSchema.DATABASE_URL.errors.map((e) => e.message)).toEqual(['Value is a URL containing a password, but this item is not sensitive']);
+  });
+
   test('url(allowPublicPassword=true) accepts a password on a public item', async () => {
     const g = await loadSchema(outdent`
       # @defaultRequired=false

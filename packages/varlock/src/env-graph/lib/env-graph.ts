@@ -206,8 +206,11 @@ export type ProxyResolutionView = Record<
   { kind: 'placeholder'; value: string } | { kind: 'omit' }
 >;
 
-/** the password in a URL's userinfo (percent-decoded where possible), if it has one */
-function getUrlPassword(val: string): string | undefined {
+/**
+ * the password in a URL's userinfo, if it has one, in each form it may take: as the URL
+ * parser reports it (percent-encoded) and decoded
+ */
+function getUrlPasswordForms(val: string): Array<string> | undefined {
   if (!val.includes('://') || !val.includes('@')) return undefined;
   let password: string;
   try {
@@ -217,9 +220,9 @@ function getUrlPassword(val: string): string | undefined {
   }
   if (!password) return undefined;
   try {
-    return decodeURIComponent(password);
+    return _.uniq([password, decodeURIComponent(password)]);
   } catch {
-    return password;
+    return [password];
   }
 }
 
@@ -1124,13 +1127,18 @@ export class EnvGraph {
       const item = this.configSchema[itemKey];
       if (item.isSensitive || item.isBuiltin) continue;
       if (item.effectiveDataType?.allowsPublicPassword) continue;
-      const passwords = collectLeaves(item.resolvedValue).redactable
-        .map(getUrlPassword)
-        .filter((pw) => pw !== undefined);
-      if (!passwords.length) continue;
+      const urlsWithPasswords = collectLeaves(item.resolvedValue).redactable
+        .map((leaf) => ({ leaf, passwordForms: getUrlPasswordForms(leaf) }))
+        .filter(({ passwordForms }) => passwordForms !== undefined);
+      if (!urlsWithPasswords.length) continue;
       sensitiveStringsCache ??= new Set(this.collectRedactableSensitiveStrings().map(({ str }) => str));
       const sensitiveStrings = sensitiveStringsCache;
-      if (passwords.every((pw) => sensitiveStrings.has(pw))) continue;
+      // skip only when the sensitive-value-inside check reports this password, which means
+      // the sensitive value appears as-is in the text. A secret that only matches once
+      // decoded (`p%40ss` for `p@ss`) is not found there, so it still warns here
+      if (urlsWithPasswords.every(({ leaf, passwordForms }) => passwordForms!.some(
+        (pw) => sensitiveStrings.has(pw) && leaf.includes(pw),
+      ))) continue;
       // resolveEnvValues may run more than once, so do not re-add
       if (item.validationErrors?.some((e) => e.message === message)) continue;
       item.validationErrors = [
