@@ -197,7 +197,7 @@ describe('url data type', () => {
     const PASSWORD_IN_URL_WARNING = 'Value is a URL containing a password, but this item is not sensitive';
     function expectAccepted(result: Awaited<ReturnType<typeof checkUrl>>, value: string) {
       if (new URL(value).password) {
-        expect(result.messages).toEqual([PASSWORD_IN_URL_WARNING]);
+        expect(result).toMatchObject({ state: 'warn', messages: [PASSWORD_IN_URL_WARNING] });
       } else {
         expect(result).toMatchObject({ state: 'valid' });
       }
