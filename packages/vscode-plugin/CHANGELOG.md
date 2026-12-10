@@ -20,6 +20,14 @@
 
 
 
+
+## 0.6.0
+<sub>2026-12-10</sub>
+
+- [#1353](https://github.com/dmno-dev/varlock/pull/1353)  *(minor)* Thanks [@jsskeen-utah](https://github.com/jsskeen-utah)! - Restrict email variables to specific domains with the allowedDomains option.
+- [#1361](https://github.com/dmno-dev/varlock/pull/1361)  *(minor)*
+  Trim leading and trailing whitespace (like a stray newline from a secret manager or pasted CI value) from all non-string types during coercion, and add a `trim=true` option to the `string` type. A whitespace-only value now counts as empty.
+
 ## 0.5.2
 <sub>2026-12-08</sub>
 
