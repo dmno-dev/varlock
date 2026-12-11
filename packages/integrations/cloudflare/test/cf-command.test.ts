@@ -7,8 +7,8 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  buildSecretsFileContent, commandArgs, extractFlag, isUploadCommand, parseSecretsList,
-  readBuildOutputWorkerEnv, secretsToPrune,
+  buildSecretsFileContent, commandArgs, deleteSecretsCommand, isUploadCommand, parseSecretsList,
+  readBuildOutputWorkerEnv, resolveSecretsTarget, secretVarConflicts, staleSecrets,
 } from '../src/cf-command';
 import { CF_SECRET_MAX_BYTES } from '../src/cli-env';
 
@@ -134,14 +134,60 @@ describe('readBuildOutputWorkerEnv', () => {
   });
 });
 
-describe('secretsToPrune', () => {
-  test('deletes secrets that were not uploaded and are not declared in the config', () => {
-    const toDelete = secretsToPrune(
-      ['SECRET', '__VARLOCK_ENV', '__VARLOCK_ENV_0', 'REMOVED_FROM_SCHEMA', 'MANAGED_ELSEWHERE'],
+describe('staleSecrets', () => {
+  test('lists secrets that were not uploaded and that the build does not declare', () => {
+    const stale = staleSecrets(
+      ['SECRET', '__VARLOCK_ENV', '__VARLOCK_ENV_0', 'REMOVED_FROM_SCHEMA', 'MANAGED_ELSEWHERE', 'NOW_A_VAR'],
       ['SECRET', '__VARLOCK_ENV'],
-      { MANAGED_ELSEWHERE: { type: 'secret' }, PUBLIC: { type: 'text', value: 'p' } },
+      { MANAGED_ELSEWHERE: { type: 'secret' }, NOW_A_VAR: { type: 'text', value: 'p' } },
     );
-    expect(toDelete).toEqual(['__VARLOCK_ENV_0', 'REMOVED_FROM_SCHEMA']);
+    expect(stale).toEqual(['__VARLOCK_ENV_0', 'REMOVED_FROM_SCHEMA']);
+  });
+});
+
+describe('secretVarConflicts', () => {
+  test('finds non-sensitive items that exist as remote secrets', () => {
+    const env = loaded({
+      WAS_SECRET: { value: 'now-public', isSensitive: false },
+      SECRET: { value: 's', isSensitive: true },
+      UNSET: { value: undefined, isSensitive: false },
+    });
+    expect(secretVarConflicts(['WAS_SECRET', 'SECRET', 'UNSET', 'NOT_IN_SCHEMA'], env)).toEqual(['WAS_SECRET']);
+  });
+});
+
+describe('resolveSecretsTarget', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'varlock-cf-target-'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test('prefers the CI name override, then --worker, then the Build Output', () => {
+    const workerDir = path.join(dir, '.cloudflare/output/v1/workers/default');
+    mkdirSync(workerDir, { recursive: true });
+    writeFileSync(path.join(workerDir, 'worker.config.json'), JSON.stringify({ name: 'built' }));
+    expect(resolveSecretsTarget(['deploy'], dir, {})?.name).toBe('built');
+    expect(resolveSecretsTarget(['deploy', '--worker', 'flag'], dir, {})?.name).toBe('flag');
+    expect(resolveSecretsTarget(['deploy', '--worker', 'flag'], dir, { CLOUDFLARE_CI_OVERRIDE_WORKER_NAME: 'ci' })?.name).toBe('ci');
+  });
+
+  test('passes on the profile and mode', () => {
+    expect(resolveSecretsTarget(['-m', 'staging', 'deploy', '--worker', 'w', '--profile', 'work'], dir, {})?.cfArgs)
+      .toEqual(['--worker', 'w', '--profile', 'work', '--mode', 'staging']);
+  });
+
+  test('gives up without a name, or for a dispatch namespace', () => {
+    expect(resolveSecretsTarget(['deploy'], dir, {})).toBeUndefined();
+    expect(resolveSecretsTarget(['deploy', '--worker', 'w', '--dispatch-namespace', 'ns'], dir, {})).toBeUndefined();
+  });
+});
+
+describe('deleteSecretsCommand', () => {
+  test('uses delete for one secret, and one bulk edit for several', () => {
+    expect(deleteSecretsCommand(['OLD'], ['--worker', 'w'])).toBe('cf workers secrets delete OLD --worker w');
+    expect(deleteSecretsCommand(['A', 'B'], ['--worker', 'w']))
+      .toBe('cf workers secrets bulk-edit --worker w --secrets \'{"A":null,"B":null}\'');
   });
 });
 
@@ -151,14 +197,5 @@ describe('parseSecretsList', () => {
   });
   test('returns undefined for unparseable output', () => {
     expect(parseSecretsList('Error: not found')).toBeUndefined();
-  });
-});
-
-describe('extractFlag', () => {
-  test('removes our flag before args reach cf', () => {
-    expect(extractFlag(['deploy', '--prune-secrets', '--dry-run'], '--prune-secrets'))
-      .toEqual({ present: true, args: ['deploy', '--dry-run'] });
-    expect(extractFlag(['deploy', '--', '--prune-secrets'], '--prune-secrets'))
-      .toEqual({ present: false, args: ['deploy', '--', '--prune-secrets'] });
   });
 });

@@ -259,7 +259,7 @@ Cloudflare's [`cf` CLI](https://github.com/cloudflare/cf) configures Workers wit
 - If the build doesn't include a non-sensitive value at all (for example you call `cloudflare()` directly without [`varlockEnv()`](#declaring-env-in-cloudflareconfigts)), it isn't deployed as a var, and `varlock-cf` lists it in its output. It's still available through `ENV`, since `__VARLOCK_ENV` carries every value.
 
 :::caution[Secrets are never removed on deploy]
-`cf` keeps a Worker's existing secrets on every deploy, so removing a sensitive item from your schema does not delete the secret on Cloudflare. Pass [`--prune-secrets`](#varlock-cf-deploy--workers-versions-create--previews-deploy) to `varlock-cf deploy` to delete secrets that are no longer in your schema or declared in `cloudflare.config.ts`. Vars are always replaced with the ones in the build.
+`cf` keeps a Worker's existing secrets on every deploy, so removing a sensitive item from your schema does not delete the secret on Cloudflare. After each deploy, `varlock-cf` lists the Worker's secrets that are no longer in your schema or declared in `cloudflare.config.ts`, and prints the `cf` command to delete them. It never deletes them itself. Vars are always replaced with the ones in the build.
 :::
 
 ### Declaring env in `cloudflare.config.ts`
@@ -366,7 +366,11 @@ Generates Cloudflare Worker types (the `Env` interface) including all varlock-ma
 
 Resolves your environment variables, then passes sensitive values and the `__VARLOCK_ENV` blob to `cf` via `--secrets-file`. Non-sensitive values deploy as the plain vars in the Build Output and are never uploaded as secrets. The file is a named pipe whose content is computed when `cf` reads it, after its build step. At that point `varlock-cf` checks the Build Output: if a non-sensitive value was built with a different value, or `cloudflare.config.ts` declares it as a secret, the deploy is aborted before `cf` gets any secrets. Don't pass `--secrets-file` yourself. Works with `--prebuilt`, `--dry-run`, `--worker`, and `--mode`.
 
-`varlock-cf deploy --prune-secrets` also deletes the Worker's secrets that varlock didn't upload and `cloudflare.config.ts` doesn't declare, after a successful deploy. The deletions land in one new version. With `--dry-run` it lists what it would delete. It only works with `deploy`, since deleting secrets changes the live Worker.
+For `deploy` and `workers versions create`, `varlock-cf` also reads the Worker's existing secrets (it never changes them):
+- Before the upload, it warns about non-sensitive items that exist as secrets on the Worker. `cf` aborts on those outside a terminal; see [the troubleshooting entry](#configuration-values--conflict-with-existing-remote-secrets-from-cf).
+- After a successful upload, it lists secrets that varlock didn't upload and `cloudflare.config.ts` doesn't declare (items removed from your schema, old `__VARLOCK_ENV_<n>` chunks, or secrets set by hand), with a `cf workers secrets delete` or `bulk-edit` command to remove them.
+
+It finds the Worker from `CLOUDFLARE_CI_OVERRIDE_WORKER_NAME`, `--worker`, or the Build Output, and passes on `--profile` and `--mode`. If it can't read the secrets (a new Worker, no credentials, or a dispatch namespace), it skips both.
 
 On Windows, a temporary file is used instead, deleted after the command exits. It's written before `cf` builds, so the Build Output is only checked when you pass `--prebuilt`.
 </div>
@@ -582,7 +586,7 @@ The generated types file is not being loaded by TypeScript. Make sure the [`@gen
 
 The Worker has a secret with the same name as a plain var in your build. This happens when an item that was `@sensitive` (and so uploaded as a secret) is now non-sensitive. `cf` replaces the secret with the var, but outside a terminal it asks first and then aborts: `deploy` aborts unless you pass `--force`, and `workers versions create` always aborts.
 
-Do the switch once with `varlock-cf deploy` from a terminal and confirm the prompt, or run it once with `--force`. Later deploys don't hit the conflict, because the secret is gone. `varlock-wrangler` isn't affected, since wrangler doesn't run this check for `--var` values.
+`varlock-cf` warns about these before the upload. Do the switch once with `varlock-cf deploy` from a terminal and confirm the prompt, or run it once with `--force`. Later deploys don't hit the conflict, because the secret is gone. `varlock-wrangler` isn't affected, since wrangler doesn't run this check for `--var` values.
 
 ### Non-wrangler deploy tools (Alchemy, SST, Pulumi)
 

@@ -162,24 +162,80 @@ export function buildSecretsFileContent(
   };
 }
 
-// --- secret pruning ---
+// --- remote secrets report ---
 
 /**
- * Secrets on the Worker to delete after a deploy: those this deploy didn't upload, and that
- * the Build Output doesn't declare (`bindings.secret()` in `cloudflare.config.ts` means the
- * user manages that one elsewhere). That leaves values removed from the schema, stale
- * `__VARLOCK_ENV_<n>` chunks, and anything set by hand and never declared.
+ * Secrets on the Worker that varlock didn't upload and the Build Output doesn't declare. A
+ * declared secret (`bindings.secret()` in `cloudflare.config.ts`) is managed elsewhere, and a
+ * declared var replaces the secret of the same name on upload, so neither is left over. That
+ * leaves values removed from the schema, stale `__VARLOCK_ENV_<n>` chunks, and anything set by
+ * hand and never declared. `cf` keeps every secret on deploy, so these are only listed, never
+ * deleted.
  */
-export function secretsToPrune(
+export function staleSecrets(
   existingSecretNames: Array<string>,
   uploadedKeys: Array<string>,
   buildEnv: Record<string, BuildOutputBinding> | undefined,
 ) {
-  const keep = new Set(uploadedKeys);
-  for (const [name, binding] of Object.entries(buildEnv ?? {})) {
-    if (binding.type === 'secret') keep.add(name);
-  }
+  const keep = new Set([...uploadedKeys, ...Object.keys(buildEnv ?? {})]);
   return existingSecretNames.filter((name) => !keep.has(name));
+}
+
+/**
+ * Non-sensitive items that exist as secrets on the Worker, usually because they used to be
+ * `@sensitive`. Once the build declares them as plain vars, `cf` asks before replacing the
+ * secret, and aborts outside a terminal.
+ */
+export function secretVarConflicts(
+  existingSecretNames: Array<string>,
+  loaded: ReturnType<typeof loadSerializedGraph>,
+) {
+  return existingSecretNames.filter((name) => {
+    const item = loaded.graph.config[name];
+    return item && !item.isSensitive && item.value !== undefined;
+  });
+}
+
+/** Name of the Worker in the Build Output, if there is one. */
+export function readBuildOutputWorkerName(projectDir: string) {
+  try {
+    const configPath = join(projectDir, '.cloudflare', 'output', 'v1', 'workers', 'default', 'worker.config.json');
+    return (JSON.parse(readFileSync(configPath, 'utf8')) as { name?: string }).name;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The Worker an upload targets, for reading its secrets: `CLOUDFLARE_CI_OVERRIDE_WORKER_NAME`
+ * (Workers Builds renames the deployed Worker with it), then `--worker`, then the Build Output.
+ * `--profile` and `--mode` are passed on so the same credentials are used. Undefined when it
+ * can't be told, or for a dispatch namespace, whose Workers the secrets commands don't reach.
+ */
+export function resolveSecretsTarget(
+  args: Array<string>,
+  projectDir: string,
+  env: Record<string, string | undefined> = process.env,
+) {
+  if (flagValue(args, '--dispatch-namespace') !== undefined) return undefined;
+  const name = env.CLOUDFLARE_CI_OVERRIDE_WORKER_NAME
+    || flagValue(args, '--worker')
+    || readBuildOutputWorkerName(projectDir);
+  if (!name) return undefined;
+  const cfArgs = ['--worker', name];
+  for (const [long, short] of [['--profile'], ['--mode', '-m']] as const) {
+    const value = flagValue(args, long) ?? (short ? flagValue(args, short) : undefined);
+    if (value) cfArgs.push(long, value);
+  }
+  return { name, cfArgs };
+}
+
+/** A command the user can run to delete `names` from the Worker, in one new version. */
+export function deleteSecretsCommand(names: Array<string>, targetArgs: Array<string>) {
+  const target = targetArgs.join(' ');
+  if (names.length === 1) return `cf workers secrets delete ${names[0]} ${target}`;
+  const patch = JSON.stringify(Object.fromEntries(names.map((name) => [name, null])));
+  return `cf workers secrets bulk-edit ${target} --secrets '${patch}'`;
 }
 
 /** Parses `cf workers secrets list` output: a JSON array, possibly after other log lines. */
@@ -194,14 +250,4 @@ export function parseSecretsList(output: string): Array<string> | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** Removes a boolean flag we handle ourselves, so cf never sees it. */
-export function extractFlag(args: Array<string>, flag: string) {
-  const doubleDashIndex = args.indexOf('--');
-  const parsed = doubleDashIndex === -1 ? args : args.slice(0, doubleDashIndex);
-  const present = parsed.includes(flag);
-  if (!present) return { present, args };
-  const index = args.indexOf(flag);
-  return { present, args: [...args.slice(0, index), ...args.slice(index + 1)] };
 }

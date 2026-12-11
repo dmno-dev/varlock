@@ -4,7 +4,7 @@
 ---
 
 Support Cloudflare's `cf` CLI:
-- new `varlock-cf` wrapper uploads env on `cf deploy`, `workers versions create` and `previews deploy`, with `--prune-secrets` to delete secrets no longer in your schema
+- new `varlock-cf` wrapper uploads env on `cf deploy`, `workers versions create` and `previews deploy`, and lists leftover secrets on the Worker
 - `varlockCloudflareVitePlugin()` works with `@cloudflare/vite-plugin` v2 (`cloudflare.config.ts`)
 - `varlockEnv()` declares your env in `cloudflare.config.ts`, for SvelteKit's adapter-cloudflare 10, Workers without Vite, and a typed native `env`
 - `varlockCloudflareTest()` wraps `@cloudflare/vitest-plugin` so tests get your env
