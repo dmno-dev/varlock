@@ -42,4 +42,26 @@ describe.skipIf(isWindows)('serveLazyFifo', () => {
     expect(await readInChild(filePath)).toBe('{"n":2}');
     expect(spawnSync('test', ['-p', filePath]).status).toBe(0); // still a pipe, not a file
   });
+  test('writes nothing when the content is withheld, so the reader never sees a file', async () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'varlock-lazy-fifo-'));
+    const filePath = path.join(dir, 'secrets');
+    let asked = false;
+    const handle = await serveLazyFifo(filePath, () => {
+      asked = true;
+      return undefined;
+    });
+    stop = handle.stop;
+    const reader = spawn(process.execPath, ['-e', `require('fs').readFileSync(${JSON.stringify(filePath)}); process.exit(0)`]);
+    let exited = false;
+    reader.on('exit', () => {
+      exited = true;
+    });
+    await new Promise((r) => {
+      setTimeout(r, 500);
+    });
+    expect(asked).toBe(true);
+    // still blocked on the pipe: an empty read would have exited 0 by now
+    expect(exited).toBe(false);
+    reader.kill();
+  });
 });

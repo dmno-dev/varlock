@@ -138,7 +138,7 @@ If your SvelteKit app is fully static (no SSR, typically using `@sveltejs/adapte
     });
     ```
 
-    Without it, `vite preview` fails with `no __VARLOCK_ENV binding found`, and every value deploys as a secret.
+    Without it, `vite preview` fails with `no __VARLOCK_ENV binding found`, and non-sensitive values aren't deployed as vars.
 
 1. **Deploy with `varlock-cf`**
 

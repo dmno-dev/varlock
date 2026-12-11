@@ -163,7 +163,7 @@ describe('Cloudflare Workers (cf CLI + vite plugin v2)', () => {
           'env.__VARLOCK_ENV ("(hidden)")',
           'env.GREETING ("hello-from-cloudflare-config")',
         ],
-        shouldNotContain: ['super-secret-value', 'uploaded as secrets'],
+        shouldNotContain: ['super-secret-value', 'are not in the build'],
       },
     ],
   });
@@ -178,13 +178,28 @@ describe('Cloudflare Workers (cf CLI + vite plugin v2)', () => {
     },
     outputAssertions: [
       {
-        description: 'non-sensitive values fall back to secrets, and are listed',
+        description: 'non-sensitive values are not uploaded as secrets, and are listed',
         shouldContain: [
-          'Deploying with varlock: 0 vars, 4 secrets',
-          'uploaded as secrets',
-          'env.PUBLIC_VAR ("(hidden)")',
+          'Deploying with varlock: 0 vars, 1 secret',
+          'are not in the build',
+          'APP_ENV, PUBLIC_VAR, API_URL',
         ],
-        shouldNotContain: ['super-secret-value'],
+        shouldNotContain: ['super-secret-value', 'env.PUBLIC_VAR', 'env.API_URL'],
+      },
+    ],
+  });
+
+  // a value that changed after the build can't deploy as a var, and is never uploaded as a secret
+  cfEnv.describeScenario('varlock-cf deploy --prebuilt with a stale build', {
+    command: 'cf build && PUBLIC_VAR=changed-after-build pnpm exec varlock-cf deploy --prebuilt --dry-run',
+    timeout: 150_000,
+    expectSuccess: false,
+    templateFiles: { ...baseTemplateFiles, 'src/index.ts': 'workers/basic-worker.ts' },
+    outputAssertions: [
+      {
+        description: 'the deploy is aborted and names the stale value',
+        shouldContain: ['aborting deploy', 'built with different values: PUBLIC_VAR', 'build is out of date', 'cloudflare.config.ts sets them itself'],
+        shouldNotContain: ['super-secret-value', 'changed-after-build', 'Deploying with varlock'],
       },
     ],
   });
@@ -272,7 +287,7 @@ describe('Cloudflare Workers (cf CLI + vite plugin v2)', () => {
           'env.PUBLIC_VAR ("public-test-value")',
           'env.SECRET_KEY ("(hidden)")',
         ],
-        shouldNotContain: ['super-secret-value', 'uploaded as secrets'],
+        shouldNotContain: ['super-secret-value', 'are not in the build'],
       },
     ],
   });

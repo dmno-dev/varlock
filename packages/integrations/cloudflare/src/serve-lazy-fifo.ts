@@ -13,9 +13,11 @@ import { execSync, spawn } from 'node:child_process';
  * The blocking `open()` lives in a child process, so the parent's event loop stays free to
  * compute the content and to clean up.
  *
- * `getContent` must not throw: handle failures there (and stop the reader) instead.
+ * `getContent` must not throw: handle failures there (and stop the reader) instead. Returning
+ * undefined writes nothing, so the reader stays blocked on the pipe and never sees a short
+ * or empty file it could mistake for real content. Stop the reader before returning it.
  */
-export async function serveLazyFifo(filePath: string, getContent: () => string) {
+export async function serveLazyFifo(filePath: string, getContent: () => string | undefined) {
   execSync(`mkfifo -m 0600 "${filePath}"`);
 
   let stopped = false;
@@ -68,7 +70,8 @@ export async function serveLazyFifo(filePath: string, getContent: () => string) 
         }
         if (!opened && buf.includes('opened\n')) {
           opened = true;
-          child.stdin!.end(getContent());
+          const content = getContent();
+          if (content !== undefined) child.stdin!.end(content);
         }
         if (buf.includes('err:')) reject(new Error(`secrets pipe failed: ${buf.trim()}`));
       });

@@ -159,7 +159,7 @@ describe('SvelteKit 3 + Cloudflare adapter 10 (cf CLI)', () => {
           'env.SECRET_KEY ("(hidden)")',
           'env.__VARLOCK_ENV ("(hidden)")',
         ],
-        shouldNotContain: ['super-secret-value', 'uploaded as secrets because'],
+        shouldNotContain: ['super-secret-value', 'are not in the build'],
       },
     ],
   });

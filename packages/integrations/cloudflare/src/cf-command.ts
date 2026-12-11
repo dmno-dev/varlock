@@ -96,6 +96,23 @@ function buildOutputHasVar(buildEnv: Record<string, BuildOutputBinding> | undefi
 
 // --- secrets file ---
 
+/**
+ * Why a non-sensitive item can't be deployed from this Build Output. Non-sensitive values are
+ * never uploaded as secrets, so these stop the deploy instead.
+ */
+export type BuildOutputMismatch = { key: string, reason: 'stale' | 'declared-secret' };
+
+/**
+ * The `--secrets-file` content: sensitive values and the `__VARLOCK_ENV` blob. Non-sensitive
+ * values are never included; they deploy as the plain vars the Build Output carries.
+ *
+ * `buildEnv` is the env of the Build Output being deployed, or undefined when it can't be
+ * inspected yet (Windows without `--prebuilt`, where the file is written before the build).
+ * When it is known, non-sensitive items are checked against it: a different value means the
+ * build is stale, and a secret declaration contradicts the schema. Both are returned in
+ * `mismatches` for the caller to stop the deploy. Items the build doesn't mention at all are
+ * returned in `notInBuild`: the native `env` won't have them, but `ENV` still does.
+ */
 export function buildSecretsFileContent(
   loaded: ReturnType<typeof loadSerializedGraph>,
   envBlob: { blob: string, encryptionKey?: string },
@@ -103,7 +120,8 @@ export function buildSecretsFileContent(
 ) {
   const secrets: Record<string, string> = {};
   const varsInBuild: Array<string> = [];
-  const nonSensitiveAsSecrets: Array<string> = [];
+  const notInBuild: Array<string> = [];
+  const mismatches: Array<BuildOutputMismatch> = [];
   let sensitiveCount = 0;
 
   for (const key in loaded.graph.config) {
@@ -113,12 +131,14 @@ export function buildSecretsFileContent(
     if (item.isSensitive) {
       secrets[key] = strValue;
       sensitiveCount++;
-    } else if (buildOutputHasVar(buildEnv, key, strValue)) {
-      varsInBuild.push(key);
-    } else {
-      secrets[key] = strValue;
-      nonSensitiveAsSecrets.push(key);
+      continue;
     }
+    if (!buildEnv) continue;
+    const binding = buildEnv[key];
+    if (!binding) notInBuild.push(key);
+    else if (binding.type === 'secret') mismatches.push({ key, reason: 'declared-secret' });
+    else if (buildOutputHasVar(buildEnv, key, strValue)) varsInBuild.push(key);
+    else mismatches.push({ key, reason: 'stale' });
   }
 
   if (envBlob.encryptionKey) secrets._VARLOCK_ENV_KEY = envBlob.encryptionKey;
@@ -137,7 +157,8 @@ export function buildSecretsFileContent(
     uploadedKeys: Object.keys(secrets),
     sensitiveCount,
     varsInBuild,
-    nonSensitiveAsSecrets,
+    notInBuild,
+    mismatches,
   };
 }
 

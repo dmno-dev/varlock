@@ -254,7 +254,9 @@ Cloudflare's [`cf` CLI](https://github.com/cloudflare/cf) configures Workers wit
 - **At build time** (`cf build` / `vite build`): non-sensitive values are added as plain-text bindings, so they are recorded in the Build Output (`.cloudflare/output/`) and deploy as Cloudflare vars. Sensitive values and `__VARLOCK_ENV` are only declared as secrets there (names, never values).
 - **In production**: `varlock-cf deploy` passes the sensitive values and `__VARLOCK_ENV` to `cf` via `--secrets-file`. `vite preview` gets the same values in memory.
 
-`cf deploy` has no `--var` flag, so plain vars can only come from the build. If a non-sensitive value isn't in the build output (for example you use `cloudflare()` directly, or the value changed after the build), `varlock-cf deploy` uploads it as a secret instead and lists it in its output.
+`cf deploy` has no `--var` flag, so plain vars can only come from the build. `varlock-cf` never uploads a non-sensitive value as a secret:
+- If the build has a different value than varlock resolves, the deploy is aborted. Usually the build is stale (deployed with `--prebuilt`), so rebuild and deploy again. It also happens when `cloudflare.config.ts` sets that key itself after `...varlockEnv()`.
+- If the build doesn't include a non-sensitive value at all (for example you call `cloudflare()` directly without [`varlockEnv()`](#declaring-env-in-cloudflareconfigts)), it isn't deployed as a var, and `varlock-cf` lists it in its output. It's still available through `ENV`, since `__VARLOCK_ENV` carries every value.
 
 :::caution[Secrets are never removed on deploy]
 `cf` keeps a Worker's existing secrets on every deploy, so removing a sensitive item from your schema does not delete the secret on Cloudflare. Pass [`--prune-secrets`](#varlock-cf-deploy--workers-versions-create--previews-deploy) to `varlock-cf deploy` to delete secrets that are no longer in your schema or declared in `cloudflare.config.ts`. Vars are always replaced with the ones in the build.
@@ -285,6 +287,8 @@ export default defineConfig({
 ```
 
 Non-sensitive items become plain vars in the build. Sensitive items and `__VARLOCK_ENV` are declared as secrets (names only): `varlock-cf deploy` uploads their values, and in `cf dev` / `vite preview` Cloudflare's tooling reads them from `process.env`, which `varlockEnv()` sets when the config is evaluated.
+
+Let `varlockEnv()` provide every item in your schema, and only add bindings varlock doesn't manage: KV, D1, services, or vars and secrets that aren't in your schema. An entry after the spread replaces varlock's binding for that key, and `varlock-cf deploy` aborts if the value it deploys no longer matches what varlock resolved.
 
 Without Vite, nothing injects varlock's runtime into your Worker, so import it first in your entry module to get `ENV`, log redaction, and leak prevention:
 
@@ -360,11 +364,11 @@ Generates Cloudflare Worker types (the `Env` interface) including all varlock-ma
 <div>
 ### `varlock-cf deploy` / `workers versions create` / `previews deploy`
 
-Resolves your environment variables, then passes sensitive values, the `__VARLOCK_ENV` blob, and any non-sensitive values missing from the Build Output to `cf` via `--secrets-file`. The file is a named pipe whose content is computed when `cf` reads it, after its build step, so it reflects the build being deployed. Don't pass `--secrets-file` yourself. Works with `--prebuilt`, `--dry-run`, `--worker`, and `--mode`.
+Resolves your environment variables, then passes sensitive values and the `__VARLOCK_ENV` blob to `cf` via `--secrets-file`. Non-sensitive values deploy as the plain vars in the Build Output and are never uploaded as secrets. The file is a named pipe whose content is computed when `cf` reads it, after its build step. At that point `varlock-cf` checks the Build Output: if a non-sensitive value was built with a different value, or `cloudflare.config.ts` declares it as a secret, the deploy is aborted before `cf` gets any secrets. Don't pass `--secrets-file` yourself. Works with `--prebuilt`, `--dry-run`, `--worker`, and `--mode`.
 
 `varlock-cf deploy --prune-secrets` also deletes the Worker's secrets that varlock didn't upload and `cloudflare.config.ts` doesn't declare, after a successful deploy. The deletions land in one new version. With `--dry-run` it lists what it would delete. It only works with `deploy`, since deleting secrets changes the live Worker.
 
-On Windows, a temporary file is used instead, deleted after the command exits, and non-sensitive values are always uploaded as secrets.
+On Windows, a temporary file is used instead, deleted after the command exits. It's written before `cf` builds, so the Build Output is only checked when you pass `--prebuilt`.
 </div>
 </div>
 
@@ -573,6 +577,12 @@ The generated types file is not being loaded by TypeScript. Make sure the [`@gen
 - Confirm you deploy with `varlock-wrangler deploy` (or `varlock-cf deploy`), not stock `wrangler deploy` / `cf deploy`, especially on [Workers Builds](#cloudflare-workers-builds-cicd)
 - Check that secret-zero CI vars are set for any plugin-backed items varlock must resolve at deploy time
 - Remember that `varlock-wrangler deploy` **replaces all** Cloudflare vars and secrets with schema-defined ones. Manually added dashboard secrets not in your schema are removed
+
+### `Configuration values (...) conflict with existing remote secrets` from `cf`
+
+The Worker has a secret with the same name as a plain var in your build. This happens when an item that was `@sensitive` (and so uploaded as a secret) is now non-sensitive. `cf` replaces the secret with the var, but outside a terminal it asks first and then aborts: `deploy` aborts unless you pass `--force`, and `workers versions create` always aborts.
+
+Do the switch once with `varlock-cf deploy` from a terminal and confirm the prompt, or run it once with `--force`. Later deploys don't hit the conflict, because the secret is gone. `varlock-wrangler` isn't affected, since wrangler doesn't run this check for `--var` values.
 
 ### Non-wrangler deploy tools (Alchemy, SST, Pulumi)
 

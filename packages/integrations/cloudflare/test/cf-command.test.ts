@@ -48,25 +48,50 @@ describe('buildSecretsFileContent', () => {
     UNSET: { value: undefined, isSensitive: true },
   });
 
-  test('skips plain vars the build already carries with the same value', () => {
+  test('uploads only sensitive values, leaving plain vars to the build', () => {
+    const result = buildSecretsFileContent(env, { blob: env.json }, {
+      PUBLIC: { type: 'text', value: 'p' },
+      CHANGED: { type: 'text', value: 'new' },
+      NUM: { type: 'text', value: '42' },
+      SECRET: { type: 'secret' },
+    });
+    expect(JSON.parse(result.content)).toEqual({ SECRET: 's', __VARLOCK_ENV: env.json });
+    expect(result.varsInBuild.sort()).toEqual(['CHANGED', 'NUM', 'PUBLIC']);
+    expect(result.mismatches).toEqual([]);
+    expect(result.notInBuild).toEqual([]);
+  });
+
+  test('reports a stale build value instead of uploading it as a secret', () => {
     const result = buildSecretsFileContent(env, { blob: env.json }, {
       PUBLIC: { type: 'text', value: 'p' },
       CHANGED: { type: 'text', value: 'old' },
       NUM: { type: 'text', value: '42' },
-      SECRET: { type: 'secret' },
     });
-    const secrets = JSON.parse(result.content);
-    expect(Object.keys(secrets).sort()).toEqual(['CHANGED', 'SECRET', '__VARLOCK_ENV']);
-    expect(secrets.CHANGED).toBe('new');
-    expect(result.varsInBuild.sort()).toEqual(['NUM', 'PUBLIC']);
-    expect(result.nonSensitiveAsSecrets).toEqual(['CHANGED']);
+    expect(JSON.parse(result.content)).toEqual({ SECRET: 's', __VARLOCK_ENV: env.json });
+    expect(result.mismatches).toEqual([{ key: 'CHANGED', reason: 'stale' }]);
   });
 
-  test('uploads everything as secrets when there is no build output', () => {
-    const secrets = JSON.parse(buildSecretsFileContent(env, { blob: env.json }, undefined).content);
-    expect(secrets).toEqual({
-      PUBLIC: 'p', CHANGED: 'new', NUM: '42', SECRET: 's', __VARLOCK_ENV: env.json,
+  test('reports a non-sensitive item the config declares as a secret', () => {
+    const result = buildSecretsFileContent(env, { blob: env.json }, {
+      PUBLIC: { type: 'secret' },
+      CHANGED: { type: 'text', value: 'new' },
+      NUM: { type: 'text', value: '42' },
     });
+    expect(JSON.parse(result.content)).not.toHaveProperty('PUBLIC');
+    expect(result.mismatches).toEqual([{ key: 'PUBLIC', reason: 'declared-secret' }]);
+  });
+
+  test('lists non-sensitive items the build does not mention, without uploading them', () => {
+    const result = buildSecretsFileContent(env, { blob: env.json }, { PUBLIC: { type: 'text', value: 'p' } });
+    expect(JSON.parse(result.content)).toEqual({ SECRET: 's', __VARLOCK_ENV: env.json });
+    expect(result.notInBuild.sort()).toEqual(['CHANGED', 'NUM']);
+  });
+
+  test('never uploads non-sensitive values when the build output is unknown', () => {
+    const result = buildSecretsFileContent(env, { blob: env.json }, undefined);
+    expect(JSON.parse(result.content)).toEqual({ SECRET: 's', __VARLOCK_ENV: env.json });
+    expect(result.notInBuild).toEqual([]);
+    expect(result.mismatches).toEqual([]);
   });
 
   test('includes the encryption key', () => {

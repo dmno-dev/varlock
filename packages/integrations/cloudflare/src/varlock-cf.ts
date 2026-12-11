@@ -149,35 +149,64 @@ async function handleUpload(rawArgs: Array<string>) {
   const envBlob = buildDeployEnvBlob(loaded, LOG_PREFIX);
   const workerName = flagValue(args, '--worker');
 
-  // Computed when cf reads the file, which is after its build step, so the Build Output
-  // reflects this deploy rather than an earlier build.
+  // On Unix the content is computed when cf reads the file, which is after its build step,
+  // so it is checked against the Build Output this deploy produced. Windows has no FIFOs, so
+  // the file is written up front: only a `--prebuilt` Build Output can be checked then.
+  const isPrebuilt = args.includes('--prebuilt');
   let summaryLogged = false;
   let uploadedKeys: Array<string> | undefined;
   let cfChild: ReturnType<typeof spawn> | undefined;
-  const getContent = () => {
+  const abort = () => {
+    cfChild?.kill();
+    process.exitCode = 1;
+    return undefined;
+  };
+  const getContent = (buildEnv: ReturnType<typeof readBuildOutputWorkerEnv>) => {
     let result: ReturnType<typeof buildSecretsFileContent>;
     try {
-      result = buildSecretsFileContent(loaded, envBlob, readBuildOutputWorkerEnv(process.cwd(), workerName));
+      result = buildSecretsFileContent(loaded, envBlob, buildEnv);
     } catch (err) {
-      // never let cf continue without the secrets: stop it, and hand it an empty file
+      // never let cf continue without the secrets
       console.error(`[${LOG_PREFIX}] failed to prepare secrets, aborting deploy:`, err);
-      cfChild?.kill();
-      process.exitCode = 1;
-      return '';
+      return abort();
+    }
+    if (result.mismatches.length) {
+      // a non-sensitive value is never uploaded as a secret, so a Build Output that can't carry
+      // it as a plain var would deploy a different value than varlock resolved
+      const stale = result.mismatches.filter((m) => m.reason === 'stale').map((m) => m.key);
+      const declaredSecret = result.mismatches.filter((m) => m.reason === 'declared-secret').map((m) => m.key);
+      console.error(`[${LOG_PREFIX}] aborting deploy: the Build Output doesn't match your resolved env`);
+      if (stale.length) {
+        console.error(`  - built with different values: ${stale.join(', ')}`);
+        console.error(`    Either the build is out of date${isPrebuilt ? ' (--prebuilt deploys it as is)' : ''}, so rebuild and deploy again,`);
+        console.error('    or cloudflare.config.ts sets them itself, so remove them there and let varlockEnv() provide them.');
+      }
+      if (declaredSecret.length) {
+        console.error(`  - declared as secrets in cloudflare.config.ts, but not sensitive in your schema: ${declaredSecret.join(', ')}`);
+        console.error('    Mark them @sensitive, or declare them as plain vars (varlockEnv() does this for you).');
+      }
+      return abort();
     }
     uploadedKeys = result.uploadedKeys;
     if (!summaryLogged) {
       summaryLogged = true;
-      const varCount = result.varsInBuild.length;
-      const secretCount = result.sensitiveCount + result.nonSensitiveAsSecrets.length;
-      console.log(`\x1b[36m✨ Deploying with varlock: ${varCount} var${varCount !== 1 ? 's' : ''}, ${secretCount} secret${secretCount !== 1 ? 's' : ''} 🧙🔒\x1b[0m`);
-      if (result.nonSensitiveAsSecrets.length) {
+      const secretCount = result.sensitiveCount;
+      const secretsLabel = `${secretCount} secret${secretCount !== 1 ? 's' : ''}`;
+      if (buildEnv) {
+        const varCount = result.varsInBuild.length;
+        console.log(`\x1b[36m✨ Deploying with varlock: ${varCount} var${varCount !== 1 ? 's' : ''}, ${secretsLabel} 🧙🔒\x1b[0m`);
+      } else {
+        console.log(`\x1b[36m✨ Deploying with varlock: ${secretsLabel}, plain vars from the build 🧙🔒\x1b[0m`);
+        if (!isWindows || isPrebuilt) {
+          console.log(`[${LOG_PREFIX}] could not read the Build Output, so non-sensitive values were not checked against it`);
+        }
+      }
+      if (result.notInBuild.length) {
         console.log(
-          `[${LOG_PREFIX}] ${result.nonSensitiveAsSecrets.length} non-sensitive value(s) uploaded as secrets `
-          + 'because the build did not include them as vars (cf deploy has no --var): '
-          + `${result.nonSensitiveAsSecrets.join(', ')}`,
+          `[${LOG_PREFIX}] ${result.notInBuild.length} non-sensitive value(s) are not in the build, so the native \`env\` `
+          + `won't have them (\`ENV\` still does): ${result.notInBuild.join(', ')}`,
         );
-        console.log(`[${LOG_PREFIX}] use varlockCloudflareVitePlugin() so the build adds them as plain vars`);
+        console.log(`[${LOG_PREFIX}] use varlockCloudflareVitePlugin() or varlockEnv() so the build adds them as plain vars`);
       }
     }
     return result.content;
@@ -186,11 +215,13 @@ async function handleUpload(rawArgs: Array<string>) {
   const filePath = join(tmpdir(), `varlock-cf-secrets-${randomBytes(8).toString('hex')}`);
   let stop: () => void = () => { /* nothing to stop for a plain file */ };
   if (isWindows) {
-    // no FIFOs: write a temp file now (cleaned up on exit). Without a build to compare
-    // against yet, non-sensitive values are uploaded as secrets.
-    writeFileSync(filePath, getContent(), { mode: 0o600 });
+    // no FIFOs: write a temp file now (cleaned up on exit). Without --prebuilt there is no
+    // Build Output to check yet; the file holds only sensitive values either way.
+    const content = getContent(isPrebuilt ? readBuildOutputWorkerEnv(process.cwd(), workerName) : undefined);
+    if (content === undefined) return;
+    writeFileSync(filePath, content, { mode: 0o600 });
   } else {
-    const handle = await serveLazyFifo(filePath, getContent);
+    const handle = await serveLazyFifo(filePath, () => getContent(readBuildOutputWorkerEnv(process.cwd(), workerName)));
     stop = handle.stop;
   }
   const cleanup = () => {
