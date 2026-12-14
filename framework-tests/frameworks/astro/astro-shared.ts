@@ -664,5 +664,149 @@ export function defineAstroTests(astroVersion: number, testDir: string, opts: { 
         ],
       });
     });
+
+    // @astrojs/cloudflare v15 configures the Worker from `cloudflare.config.ts` (`cf` 1.0) and
+    // calls `cloudflare()` from `@cloudflare/vite-plugin` v2 itself, so `varlockEnv()` declares
+    // the env bindings there and `varlock-cf` deploys.
+    describe(`Astro v${astroVersion} — Cloudflare adapter 15 (cf CLI)`, () => {
+      const cf15Env = new FrameworkTestEnv({
+        testDir,
+        framework: `astro-v${astroVersion}-cloudflare-15`,
+        packageManager: 'pnpm',
+        dependencies: {
+          astro: `^${astroVersion}.5`,
+          varlock: 'will-be-replaced',
+          '@varlock/astro-integration': 'will-be-replaced',
+          '@varlock/cloudflare-integration': 'will-be-replaced',
+          '@astrojs/cloudflare': '^15',
+          cf: '^1',
+        },
+        templateFiles: {
+          '.env.schema': 'schemas/.env.schema',
+          '.env.dev': 'schemas/.env.dev',
+          '.env.prod': 'schemas/.env.prod',
+          'astro.config.mts': 'configs/astro.config.cloudflare.mts',
+          'cloudflare.config.ts': 'configs/cloudflare.config.astro.ts',
+          'src/pages/index.astro': 'pages/server-basic-page.astro',
+          'src/pages/api/health.ts': 'pages/api-endpoint.ts',
+          'src/pages/api/native.ts': 'pages/native-env-endpoint.ts',
+        },
+      });
+
+      beforeAll(() => cf15Env.setup(), 180_000);
+      afterAll(() => cf15Env.teardown());
+
+      const workerConfigPath = '.cloudflare/output/v1/workers/default/worker.config.json';
+      const envRequests = [
+        {
+          path: '/',
+          bodyAssertions: {
+            shouldContain: ['public-var-value', 'env-specific-var--dev', 'sensitive-var-available'],
+            shouldNotContain: ['super-secret-value'],
+          },
+        },
+        {
+          path: '/api/native',
+          bodyAssertions: {
+            // super-secret-value
+            shouldContain: [
+              'native_public_var::public-var-value',
+              'env_public_var::public-var-value',
+              'native_secret_length::18',
+              'env_secret_length::18',
+            ],
+          },
+        },
+      ];
+
+      cf15Env.describeDevScenario('dev: ENV and native env, updated after an .env edit', {
+        command: `astro dev --port ${port()}`,
+        readyPattern: /http:\/\/localhost/,
+        readyTimeout: 60_000,
+        timeout: 120_000,
+        requests: [
+          ...envRequests,
+          {
+            // the Cloudflare plugin reads secret values from process.env in its own config
+            // hook, so varlock has to reload the env before that hook on a dev restart
+            label: 'after editing the secret and a public value',
+            path: '/api/native',
+            fileEdits: {
+              '.env.dev': [
+                'ENV_SPECIFIC_VAR=env-specific-var--dev',
+                'PUBLIC_DYNAMIC_VAR=public-dynamic-var--dev',
+                'PUBLIC_VAR=edited-public',
+                'SENSITIVE_VAR=edited-secret-value',
+              ].join('\n'),
+            },
+            fileEditDelay: 10_000,
+            bodyAssertions: {
+              shouldContain: [
+                'native_public_var::edited-public',
+                'env_public_var::edited-public',
+                'native_secret_length::19',
+                'env_secret_length::19',
+              ],
+            },
+          },
+        ],
+        outputAssertions: [
+          {
+            description: 'sensitive value is redacted in console output',
+            shouldContain: ['secret-log-test:'],
+            shouldNotContain: ['super-secret-value'],
+          },
+        ],
+      });
+
+      cf15Env.describeScenario('build: plain vars and secret names in the Build Output', {
+        command: 'astro build',
+        expectSuccess: true,
+        timeout: 180_000,
+        fileAssertions: [
+          {
+            description: 'non-sensitive values are text vars, sensitive ones are declared secrets',
+            filePath: workerConfigPath,
+            shouldContain: [
+              '"PUBLIC_VAR":{"type":"text","value":"public-var-value"}',
+              '"SENSITIVE_VAR":{"type":"secret"}',
+              '"__VARLOCK_ENV":{"type":"secret"}',
+            ],
+          },
+          {
+            description: 'sensitive value is not in any built output',
+            fileGlob: '{.cloudflare,dist}/**/*.*',
+            shouldNotContain: ['super-secret-value'],
+          },
+        ],
+      });
+
+      cf15Env.describeDevScenario('build + preview', {
+        command: `astro build && pnpm exec astro preview --port ${port()}`,
+        readyPattern: /http:\/\/localhost/,
+        readyTimeout: 180_000,
+        timeout: 240_000,
+        requests: envRequests,
+      });
+
+      cf15Env.describeScenario('varlock-cf deploy --dry-run', {
+        command: 'varlock-cf deploy --dry-run',
+        expectSuccess: true,
+        timeout: 180_000,
+        outputAssertions: [
+          {
+            description: 'plain vars stay vars, secrets are uploaded by varlock-cf',
+            shouldContain: [
+              'Deploying with varlock:',
+              '1 secret',
+              'env.PUBLIC_VAR ("public-var-value")',
+              'env.SENSITIVE_VAR ("(hidden)")',
+              'env.__VARLOCK_ENV ("(hidden)")',
+            ],
+            shouldNotContain: ['super-secret-value', 'are not in the build'],
+          },
+        ],
+      });
+    });
   }
 }

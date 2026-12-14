@@ -34,7 +34,7 @@ All paths use the same `.env.schema`, and `varlock-wrangler deploy` (or `varlock
 | **[`varlock-wrangler`](#approach-1-using-varlock-wrangler)** | Plain Workers, minimal tooling | `varlock-wrangler dev` injects env via FIFO and watches `.env` files; `varlock-wrangler deploy` uploads vars + secrets |
 | **[Vite plugin](#approach-2-with-the-vite-plugin)** | Already using [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/) | `vite dev` injects into miniflare automatically; `vite build` + `varlock-wrangler deploy` |
 | **[`cf` CLI](#approach-3-with-the-cf-cli)** | Projects using Cloudflare's `cf` CLI and `cloudflare.config.ts` (Vite plugin v2) | `cf dev` / `cf build` get env from the Vite plugin; `varlock-cf deploy` uploads secrets |
-| **[Astro adapter](/integrations/astro/#deploying-to-cloudflare-workers)** | Astro with [`@astrojs/cloudflare`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/) | `@varlock/astro-integration` auto-detects the adapter; `astro dev` works as-is; `astro build` + `varlock-wrangler deploy` |
+| **[Astro adapter](/integrations/astro/#deploying-to-cloudflare-workers)** | Astro with [`@astrojs/cloudflare`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/) | `@varlock/astro-integration` auto-detects the adapter; `astro dev` works as-is; adapter 15: `varlockEnv()` in `cloudflare.config.ts` + `varlock-cf deploy`; adapter 14: `astro build` + `varlock-wrangler deploy` |
 | **[SvelteKit](/integrations/sveltekit/#setup-for-cloudflare-workers)** | SvelteKit with [`@sveltejs/adapter-cloudflare`](https://svelte.dev/docs/kit/adapter-cloudflare) | `@varlock/vite-integration` auto-detects the adapter; `vite dev` via an SSR entry loader; `vite build` + `varlock-wrangler deploy` |
 
 :::caution[Using SvelteKit? Follow the SvelteKit guide instead]
@@ -267,6 +267,7 @@ Cloudflare's [`cf` CLI](https://github.com/cloudflare/cf) configures Workers wit
 `varlockEnv()` returns varlock's resolved env as bindings you spread into `cloudflare.config.ts`. Use it instead of `varlockCloudflareVitePlugin()` when something else calls `cloudflare()` for you, or when there is no Vite config at all:
 
 - **SvelteKit with `@sveltejs/adapter-cloudflare` 10 or newer.** The adapter calls `cloudflare()` itself. See the [SvelteKit guide](/integrations/sveltekit/).
+- **Astro with `@astrojs/cloudflare` 15 or newer.** The adapter calls `cloudflare()` itself. See the [Astro guide](/integrations/astro/#deploying-to-cloudflare-workers).
 - **Workers without Vite**, where `cf dev` falls back to the wrangler dev server.
 - **A typed native `env`.** The return type is keyed by your schema once [type generation](#type-safety-and-intellisense) is on, so the `env` type `cf` generates from `cloudflare.config.ts` includes your items.
 

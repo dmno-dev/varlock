@@ -688,14 +688,31 @@ export function varlockVitePlugin(
     return lines;
   }
 
+  /**
+   * Set when the pre-enforced hook below already brought the env up to date for
+   * this config resolution, so the main hook does not check (or retry) again.
+   */
+  let envFreshnessHandled = false;
+
   const lifecyclePlugin = {
     name: 'varlock-dev-key-lifecycle',
     enforce: 'pre',
-    config(_config, env) {
+    config(config, env) {
       // `vite preview` also reports `command: 'serve'`, but it runs a finished
       // build that was encrypted with a real key. Minting there would only turn
       // the clear "key is not set" runtime error into an opaque decrypt failure.
       if (env.command === 'serve' && !env.isPreview) {
+        // On a dev restart (e.g. an .env edit), reload the env before other plugins'
+        // `config` hooks run. Plugins that read `process.env` there would otherwise see
+        // the old values: the Cloudflare Vite plugin captures secret values and
+        // evaluates `cloudflare.config.ts` (and `varlockEnv()`) in its own hook, before
+        // the post-enforced main hook below gets to reload.
+        const rootDirSource = vitePluginOptions?.rootDir ?? config.root;
+        const projectRoot = rootDirSource ? path.resolve(rootDirSource) : undefined;
+        if (projectRoot && projectRoot !== loadedConfigDir) reloadConfig(projectRoot);
+        else ensureVarlockEnvFresh(loadedConfigDir);
+        envFreshnessHandled = true;
+
         ensureDevEncryptionKey(vitePluginOptions?.rootDir);
       }
     },
@@ -797,7 +814,9 @@ See https://varlock.dev/integrations/vite/ for more details.
       // reload - but only when the env is actually stale (an env file changed
       // or the last load failed). A restart for any other reason (a config-only
       // reload) keeps the snapshot that config was evaluated against.
-      if (rootDiffersFromLoaded) {
+      if (envFreshnessHandled) {
+        envFreshnessHandled = false;
+      } else if (rootDiffersFromLoaded) {
         reloadConfig(projectRoot);
       } else if (isDevCommand) {
         ensureVarlockEnvFresh(loadedConfigDir);
