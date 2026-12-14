@@ -45,6 +45,7 @@ describe('SvelteKit 3 + Cloudflare adapter 10 (cf CLI)', () => {
       'src/routes/+page.svelte': 'pages/basic-page.svelte',
       'src/routes/api/env/+server.ts': 'routes/env-endpoint.ts',
       'src/routes/api/native/+server.ts': 'routes/native-env-endpoint.ts',
+      'src/routes/api/secret-length/+server.ts': 'routes/secret-length-endpoint.ts',
     },
   });
 
@@ -88,6 +89,36 @@ describe('SvelteKit 3 + Cloudflare adapter 10 (cf CLI)', () => {
     readyTimeout: 60_000,
     deleteFiles,
     requests: envRequests,
+  });
+
+  // adapter 10 starts its platform proxy once and keeps it across dev restarts, so the native
+  // env keeps the values from when `vite dev` started. ENV must still update. Once the adapter
+  // restarts the proxy on config changes, also assert native_secret_length / native_public_var
+  env.describeDevScenario('dev: an .env edit updates ENV', {
+    command: `vite dev --port ${BASE_PORT + 2}`,
+    readyPattern: new RegExp(`localhost:${BASE_PORT + 2}`),
+    readyTimeout: 60_000,
+    deleteFiles,
+    requests: [
+      {
+        path: '/api/secret-length',
+        bodyAssertions: {
+          // super-secret-value
+          shouldContain: ['native_secret_length::18', 'env_secret_length::18', 'native_public_var::public-test-value'],
+        },
+      },
+      {
+        label: 'after editing the secret and a public value',
+        path: '/api/secret-length',
+        fileEdits: {
+          '.env.dev': 'APP_ENV=dev\nPUBLIC_DYNAMIC_VAR=public-dynamic-dev\nSECRET_KEY=edited-secret\nPUBLIC_VAR=edited-public\n',
+        },
+        fileEditDelay: 8_000,
+        bodyAssertions: {
+          shouldContain: ['env_secret_length::13', 'env_public_var::edited-public'],
+        },
+      },
+    ],
   });
 
   env.describeScenario('build: plain vars and secret names in the Build Output', {

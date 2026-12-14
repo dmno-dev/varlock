@@ -154,6 +154,10 @@ If your SvelteKit app is fully static (no SSR, typically using `@sveltejs/adapte
 
 </Steps>
 
+:::note[Native `env` in `vite dev`]
+In `vite dev`, adapter 10 starts Cloudflare's platform proxy once and keeps it when the dev server restarts. After you edit an `.env` file, `ENV` has the new values right away, but the native `env` (`platform.env` and `cloudflare:workers`) keeps the values from when `vite dev` started. Restart `vite dev` to update it, or read values through `ENV`.
+:::
+
 ### Deploying via Cloudflare Workers Builds
 
 If you deploy through [Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/), two pieces of configuration must be set in the dashboard, and neither can be committed to the repo:
