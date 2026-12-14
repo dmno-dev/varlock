@@ -22,7 +22,7 @@ describe('SvelteKit 3 + Cloudflare adapter 10 (cf CLI)', () => {
     framework: 'sveltekit-adapter-cloudflare-10',
     packageManager: 'pnpm',
     dependencies: {
-      '@sveltejs/adapter-cloudflare': '^10',
+      '@sveltejs/adapter-cloudflare': '^10.0.1',
       '@sveltejs/kit': '^3.5',
       '@sveltejs/vite-plugin-svelte': '^7',
       svelte: '^5',
@@ -91,10 +91,9 @@ describe('SvelteKit 3 + Cloudflare adapter 10 (cf CLI)', () => {
     requests: envRequests,
   });
 
-  // adapter 10 starts its platform proxy once and keeps it across dev restarts, so the native
-  // env keeps the values from when `vite dev` started. ENV must still update. Once the adapter
-  // restarts the proxy on config changes, also assert native_secret_length / native_public_var
-  env.describeDevScenario('dev: an .env edit updates ENV', {
+  // adapter 10.0.1+ restarts its platform proxy when the config or a secret changes
+  // (sveltejs/kit#18008), so the native env updates along with ENV
+  env.describeDevScenario('dev: an .env edit updates ENV and the native env', {
     command: `vite dev --port ${BASE_PORT + 2}`,
     readyPattern: new RegExp(`localhost:${BASE_PORT + 2}`),
     readyTimeout: 60_000,
@@ -115,7 +114,12 @@ describe('SvelteKit 3 + Cloudflare adapter 10 (cf CLI)', () => {
         },
         fileEditDelay: 8_000,
         bodyAssertions: {
-          shouldContain: ['env_secret_length::13', 'env_public_var::edited-public'],
+          shouldContain: [
+            'env_secret_length::13',
+            'env_public_var::edited-public',
+            'native_secret_length::13',
+            'native_public_var::edited-public',
+          ],
         },
       },
     ],
