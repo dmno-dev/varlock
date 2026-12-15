@@ -121,7 +121,11 @@ export abstract class DecoratorInstance {
       // unquoted value that looks like a fn call but did not parse as one
       const malformedFnCall = getMalformedFunctionCallError(
         this.parsedDecorator.value,
-        { decoratorName: this.name, strayText: this.parsedDecorator.strayText },
+        {
+          decoratorName: this.name,
+          strayText: this.parsedDecorator.strayText,
+          registeredResolvers: this.graph.registeredResolverFunctions,
+        },
       );
       if (malformedFnCall) {
         this._errors.push(malformedFnCall);

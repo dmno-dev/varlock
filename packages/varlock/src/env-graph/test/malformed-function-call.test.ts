@@ -59,4 +59,29 @@ describe('malformed function calls', () => {
     `);
     expect(schemaErrorMessages(g, 'ITEM')).toEqual(['@placeholder value looks like a call to fn() but could not be parsed as a function call']);
   });
+  test('unclosed call to a known function errors instead of becoming a string', async () => {
+    const g = await loadSchema(outdent`
+      UNCLOSED=concat("a", "b"
+      UNCLOSED_UNQUOTED=exec(echo hi
+      # @sensitive=forEnv(prod
+      UNCLOSED_DEC=foo
+    `);
+    for (const [key, fnName] of [['UNCLOSED', 'concat'], ['UNCLOSED_UNQUOTED', 'exec']]) {
+      expect(schemaErrorMessages(g, key)).toEqual([`Value looks like a call to ${fnName}() but could not be parsed as a function call`]);
+      expect(g.configSchema[key].resolvedValue).toBeUndefined();
+    }
+    expect(schemaErrorMessages(g, 'UNCLOSED_DEC')).toEqual(['@sensitive value looks like a call to forEnv() but could not be parsed as a function call']);
+  });
+
+  test('unclosed parenthesis after a word that is not a function is still a string', async () => {
+    const g = await loadSchema(outdent`
+      PASSWORD=hunter(2
+      SMILEY=sad:(
+    `);
+    expect(g.configSchema.PASSWORD.resolvedValue).toBe('hunter(2');
+    expect(g.configSchema.SMILEY.resolvedValue).toBe('sad:(');
+    for (const key of ['PASSWORD', 'SMILEY']) {
+      expect(schemaErrorMessages(g, key)).toEqual([]);
+    }
+  });
 });

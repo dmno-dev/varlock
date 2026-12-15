@@ -326,7 +326,9 @@ export class ConfigItem {
           def.source!, // parsedValue is only set for source-backed defs
           this.envGraph.registeredResolverFunctions,
         );
-        const malformedFnCall = getMalformedFunctionCallError(def.itemDef.parsedValue);
+        const malformedFnCall = getMalformedFunctionCallError(def.itemDef.parsedValue, {
+          registeredResolvers: this.envGraph.registeredResolverFunctions,
+        });
         if (malformedFnCall) this._schemaErrors.push(malformedFnCall);
       }
       await def.itemDef.resolver?.process(this);
