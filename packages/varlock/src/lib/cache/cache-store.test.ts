@@ -147,6 +147,26 @@ describe('CacheStore', () => {
       expect(raw['plugin:test:exp']).toBeUndefined();
     });
 
+    it('does not delete a fresh entry written while cleaning up an expired one', async () => {
+      const store = new CacheStore();
+      const otherProcess = new CacheStore();
+      await store.set('plugin:test:exp', 'old', 1);
+      await new Promise<void>((r) => {
+        setTimeout(r, 10);
+      });
+
+      // get() reads the file without a lock, then takes the lock to remove the expired entry.
+      // Another process that saw the same expired entry can produce and store a new value in between.
+      const withFileLock = (store as any).withFileLock.bind(store);
+      vi.spyOn(store as any, 'withFileLock').mockImplementationOnce(async (fn: any) => {
+        await otherProcess.set('plugin:test:exp', 'fresh', 60_000);
+        return withFileLock(fn);
+      });
+
+      expect(await store.get('plugin:test:exp')).toBeUndefined();
+      expect((await otherProcess.get('plugin:test:exp'))?.value).toBe('fresh');
+    });
+
     it('prunes expired entries on writes', async () => {
       const store = new CacheStore();
       await store.set('plugin:test:old', 'v', 1);
