@@ -1569,11 +1569,13 @@ export class EnvGraph {
     return redactDec ?? redactLogsDec;
   }
 
+  /**
+   * Finds a graph-level root decorator (one setting for the whole graph, e.g. `@preventLeaks`).
+   * `sortedDataSources` is in decreasing order of precedence, so the first source that sets it wins:
+   * an importing file over the files it imports, `.env.local` over `.env.schema`, and so on.
+   */
   getRootDec(decoratorName: string) {
-    // currently this is just used above, but may want to rework
-    // to track values once as we process sources
-    const sources = Array.from(this.sortedDataSources).reverse();
-    for (const s of sources) {
+    for (const s of this.sortedDataSources) {
       if (s.disabled) continue;
       const dec = s.getRootDec(decoratorName);
       if (dec) return dec;
