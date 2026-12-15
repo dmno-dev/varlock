@@ -8,9 +8,12 @@ import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { spawn, execSync } from 'node:child_process';
 
-import { execSyncVarlock, VarlockExecError } from 'varlock/exec-sync-varlock';
+import { VarlockExecError } from 'varlock/exec-sync-varlock';
 import { encryptEnvBlobSync, generateEncryptionKeyHex } from 'varlock/encrypt-env';
 import { formatEnvLine } from './format-env-line';
+import {
+  CF_SECRET_MAX_BYTES, chunkString, loadSerializedGraph, writeExecErrorOutput, type SerializedGraph,
+} from './cli-env';
 import {
   isPreviewDeployCommand, withInjectedArgs, wranglerCommandArgs, wranglerFlagValue, wranglerProjectDir,
 } from './wrangler-command-detection';
@@ -86,40 +89,6 @@ function captureWrangler(args: Array<string>, timeoutMs = 20_000): Promise<strin
   });
 }
 
-/**
- * Pipe the CLI's own error output through. A crashed CLI (native abort, signal) may leave
- * stderr empty, so also print the diagnostic message carrying the command and exit status.
- */
-function writeExecErrorOutput(err: VarlockExecError) {
-  if (err.stderr) process.stderr.write(err.stderr);
-  if (err.crashed || !err.stderr) process.stderr.write(`\n${err.message}\n`);
-}
-
-/**
- * `cwd` mirrors wrangler's own `--cwd` flag: wrangler runs as if started there, so
- * varlock has to resolve the same project's .env files rather than the caller's.
- */
-function loadSerializedGraph(cwd?: string) {
-  const { stdout } = execSyncVarlock('load --format json-full --compact', {
-    fullResult: true,
-    ...cwd && { cwd },
-    integrationTelemetry: {
-      name: __VARLOCK_INTEGRATION_NAME__,
-      version: __VARLOCK_INTEGRATION_VERSION__,
-    },
-  });
-  return {
-    json: stdout,
-    graph: JSON.parse(stdout) as {
-      basePath?: string,
-      sources: Array<{ label: string, enabled: boolean, path?: string, contentHash?: string }>,
-      settings?: { encryptInjectedEnv?: boolean },
-      config: Record<string, { value: unknown, isSensitive: boolean, isDynamic?: boolean }>,
-    },
-  };
-}
-
-type SerializedGraph = ReturnType<typeof loadSerializedGraph>['graph'];
 
 /**
  * Comparison key used to decide whether a reload actually changed the env.
@@ -323,32 +292,6 @@ function createServingTempFile(prefix: string) {
   return {
     filePath, cleanup, startServing,
   };
-}
-
-// Cloudflare secrets are limited to 5KB each.
-// __VARLOCK_ENV can exceed this, so we split it into chunks.
-const CF_SECRET_MAX_BYTES = 5120;
-
-/**
- * Split a string into chunks where each chunk's UTF-8 byte length ≤ maxBytes.
- * Unlike slicing a Buffer, this never splits a multi-byte character.
- */
-function chunkString(str: string, maxBytes: number): Array<string> {
-  const chunks: Array<string> = [];
-  let current = '';
-  let currentBytes = 0;
-  for (const char of str) {
-    const charBytes = Buffer.byteLength(char);
-    if (currentBytes + charBytes > maxBytes && current) {
-      chunks.push(current);
-      current = '';
-      currentBytes = 0;
-    }
-    current += char;
-    currentBytes += charBytes;
-  }
-  if (current) chunks.push(current);
-  return chunks;
 }
 
 /**

@@ -171,6 +171,34 @@ If your config becomes invalid (a failed validation, a syntax error in a schema 
 
 ---
 
+## Deploying to Cloudflare Workers
+
+Nuxt 4.7 and newer can run on Cloudflare Workers through Cloudflare's [`cf` CLI](/integrations/cloudflare/#approach-3-with-the-cf-cli). `cf init` sets `server.builder: 'vite'` and adds `cloudflare()` from `@cloudflare/vite-plugin` to `nuxt.config.ts`. Keep the varlock module, and replace `cloudflare()` with `varlockCloudflareVitePlugin()` from [`@varlock/cloudflare-integration`](/integrations/cloudflare/):
+
+<InstallJsDepsWidget packages="@varlock/cloudflare-integration" />
+
+```diff lang="ts" title="nuxt.config.ts"
+-import { cloudflare } from '@cloudflare/vite-plugin';
++import { varlockCloudflareVitePlugin } from '@varlock/cloudflare-integration';
+
+export default defineNuxtConfig({
+  modules: ['@varlock/nuxt-integration'],
+  vite: {
+-    plugins: [cloudflare()],
++    plugins: [varlockCloudflareVitePlugin()],
+  },
+  server: {
+    builder: 'vite',
+  },
+});
+```
+
+Add `nodejs_compat` to `compatibilityFlags` in `cloudflare.config.ts`, and deploy with `varlock-cf deploy` instead of `cf deploy`.
+
+With this server builder Nuxt does not run Nitro, so there are no server routes (`server/api/**`). Read `ENV` in pages and server-side composables like `useAsyncData` instead. The [public dynamic env endpoint](#public-dynamic-env-endpoint) is a server route too, so it isn't available.
+
+---
+
 ## Managing multiple environments
 
 Varlock can load multiple _environment-specific_ `.env` files (e.g., `.env.development`, `.env.preview`, `.env.production`) by using the [`@currentEnv` root decorator](/reference/root-decorators/#currentenv). This is different from Nuxt's default behavior, which relies on its own [environment overrides](https://nuxt.com/docs/getting-started/configuration#environment-overrides).

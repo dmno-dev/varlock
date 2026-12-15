@@ -5,4 +5,5 @@ defineTanstackTests('vite8', import.meta.dirname, {
   reactPluginVersion: '^6',
   portBase: 15400,
   nitroVersion: '3.0.260903-beta',
+  cfCli: true,
 });

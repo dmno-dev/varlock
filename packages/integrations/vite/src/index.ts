@@ -688,14 +688,31 @@ export function varlockVitePlugin(
     return lines;
   }
 
+  /**
+   * Set when the pre-enforced hook below already brought the env up to date for
+   * this config resolution, so the main hook does not check (or retry) again.
+   */
+  let envFreshnessHandled = false;
+
   const lifecyclePlugin = {
     name: 'varlock-dev-key-lifecycle',
     enforce: 'pre',
-    config(_config, env) {
+    config(config, env) {
       // `vite preview` also reports `command: 'serve'`, but it runs a finished
       // build that was encrypted with a real key. Minting there would only turn
       // the clear "key is not set" runtime error into an opaque decrypt failure.
       if (env.command === 'serve' && !env.isPreview) {
+        // On a dev restart (e.g. an .env edit), reload the env before other plugins'
+        // `config` hooks run. Plugins that read `process.env` there would otherwise see
+        // the old values: the Cloudflare Vite plugin captures secret values and
+        // evaluates `cloudflare.config.ts` (and `varlockEnv()`) in its own hook, before
+        // the post-enforced main hook below gets to reload.
+        const rootDirSource = vitePluginOptions?.rootDir ?? config.root;
+        const projectRoot = rootDirSource ? path.resolve(rootDirSource) : undefined;
+        if (projectRoot && projectRoot !== loadedConfigDir) reloadConfig(projectRoot);
+        else ensureVarlockEnvFresh(loadedConfigDir);
+        envFreshnessHandled = true;
+
         ensureDevEncryptionKey(vitePluginOptions?.rootDir);
       }
     },
@@ -708,6 +725,14 @@ export function varlockVitePlugin(
     resolveId(id) {
       if (id === VARLOCK_INIT_MODULE_ID) return id;
       if (id === VARLOCK_CLIENT_INIT_MODULE_SPECIFIER) return VARLOCK_CLIENT_INIT_MODULE_ID;
+      // Keep the `cloudflare:workers` runtime import that the SvelteKit+Cloudflare env
+      // loader injects into the SSR entry (see configResolved). This plugin is
+      // `enforce: 'post'`, so a plugin that resolves the specifier itself runs first and
+      // wins: the Cloudflare Vite plugin, or adapter-cloudflare 10, which maps it to a Node
+      // stub so it can analyse routes after the build. A global `build.rollupOptions.external`
+      // would override those, and the adapter's plugins aren't visible yet in the `config`
+      // hook, so this has to be a resolver fallback.
+      if (id === 'cloudflare:workers' && !isDevCommand) return { id, external: true };
     },
     load(id) {
       if (id === VARLOCK_INIT_MODULE_ID) {
@@ -789,15 +814,15 @@ See https://varlock.dev/integrations/vite/ for more details.
       // reload - but only when the env is actually stale (an env file changed
       // or the last load failed). A restart for any other reason (a config-only
       // reload) keeps the snapshot that config was evaluated against.
-      if (rootDiffersFromLoaded) {
+      if (envFreshnessHandled) {
+        envFreshnessHandled = false;
+      } else if (rootDiffersFromLoaded) {
         reloadConfig(projectRoot);
       } else if (isDevCommand) {
         ensureVarlockEnvFresh(loadedConfigDir);
       }
 
       // we do not want to inject via config.define - instead we use @rollup/plugin-replace
-
-      const hasCfPlugin = config.plugins?.flat().some((p: any) => p?.name?.includes('cloudflare'));
 
       if (!configIsValid) {
         if (isDevCommand) {
@@ -807,18 +832,6 @@ See https://varlock.dev/integrations/vite/ for more details.
           console.error('\n[varlock] config is invalid — cannot proceed with build\n');
           process.exit(1);
         }
-      }
-
-      if (!hasCfPlugin) {
-        // Keep the `cloudflare:workers` runtime import that the SvelteKit+Cloudflare
-        // env loader injects into the SSR entry (see configResolved). The adapter
-        // isn't resolvable this early, so we add it whenever the CF Vite plugin is
-        // absent — it's inert unless something actually imports the specifier
-        // (Rollup only externalizes specifiers that appear in the module graph).
-        // When the CF Vite plugin IS present (non-SvelteKit CF setups) it manages
-        // `cloudflare:*` externals itself, so we stay out of its way. Returned as a
-        // partial config so Vite's mergeConfig folds it into any existing externals.
-        return { build: { rollupOptions: { external: ['cloudflare:workers'] } } };
       }
     },
     // vite 6+: per-environment config

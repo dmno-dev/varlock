@@ -171,7 +171,9 @@ When deploying SSR Astro apps to serverless platforms, varlock injects the resol
 
 ## Deploying to Cloudflare Workers
 
-If you deploy your SSR Astro app to Cloudflare Workers via [`@astrojs/cloudflare`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/), install [`@varlock/cloudflare-integration`](/integrations/cloudflare/) alongside the Astro integration. The Astro integration **auto-detects** the Cloudflare adapter and wires up env injection into the worker. There's no extra Vite or adapter config to write, and you keep using `astro dev` as normal.
+If you deploy your SSR Astro app to Cloudflare Workers via [`@astrojs/cloudflare`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/), install [`@varlock/cloudflare-integration`](/integrations/cloudflare/) alongside the Astro integration. The Astro integration **auto-detects** the Cloudflare adapter and wires up env injection into the worker, and you keep using `astro dev` as normal.
+
+`@astrojs/cloudflare` 15 configures the Worker from `cloudflare.config.ts` and deploys with Cloudflare's [`cf` CLI](/integrations/cloudflare/#approach-3-with-the-cf-cli). The steps below are for adapter 15. If you are still on adapter 14 with a wrangler config, see [below](#astrojscloudflare-14-and-wrangler).
 
 Static and prerendered pages work too: they are rendered at build time with your resolved env, so a fully static site (`output: 'static'`) needs no vars or secrets uploaded to Cloudflare at all.
 
@@ -183,7 +185,7 @@ Static and prerendered pages work too: they are rendered at build time with your
 
 1. **Use the Cloudflare adapter as usual**
 
-    No varlock-specific Cloudflare setup is needed. Use the standard adapter alongside `varlockAstroIntegration()`:
+    Use the standard adapter alongside `varlockAstroIntegration()`:
 
     ```ts title="astro.config.ts"
     import { defineConfig } from 'astro/config';
@@ -197,31 +199,67 @@ Static and prerendered pages work too: they are rendered at build time with your
     });
     ```
 
-1. **Deploy with `varlock-wrangler`**
+1. **Add `varlockEnv()` to `cloudflare.config.ts`**
 
-    Use [`varlock-wrangler`](/integrations/cloudflare/#varlock-wrangler-cli) so your resolved env is uploaded as Cloudflare vars and secrets at deploy time:
+    The adapter calls `cloudflare()` from `@cloudflare/vite-plugin` itself, so varlock can't add bindings through the Vite config. Spread [`varlockEnv()`](/integrations/cloudflare/#declaring-env-in-cloudflareconfigts) into the Worker's `env` instead:
+
+    ```ts title="cloudflare.config.ts" ins={2,8,9}
+    import { defineConfig } from 'cf/config';
+    import { varlockEnv } from '@varlock/cloudflare-integration/config';
+
+    export default defineConfig({
+      worker: {
+        name: 'my-astro-app',
+        compatibilityDate: '2026-12-01',
+        compatibilityFlags: ['nodejs_compat'],
+        env: { ...varlockEnv() },
+      },
+    });
+    ```
+
+    Without it, `astro dev` still works, but `astro preview` fails with a missing `__VARLOCK_ENV` binding, and non-sensitive values are not deployed as Cloudflare vars (they are still available through `ENV`).
+
+1. **Deploy with `varlock-cf`**
+
+    Use [`varlock-cf`](/integrations/cloudflare/#varlock-cf-cli) so your sensitive values are uploaded as Cloudflare secrets at deploy time. `cf deploy` runs `astro build` for you:
 
     ```diff lang="json" title="package.json" add="varlock-"
     {
       "scripts": {
         "dev": "astro dev",
         "build": "astro build",
-        "deploy": "astro build && varlock-wrangler deploy"
+        "deploy": "varlock-cf deploy"
       }
     }
     ```
 
+    On Workers Builds, set the deploy command to `npx varlock-cf deploy`.
+
 </Steps>
 
 :::caution[Requires `nodejs_compat`]
-Varlock relies on a handful of `node:*` built-ins at runtime, so your worker must enable Cloudflare's Node.js compatibility layer. Add `nodejs_compat` to `compatibility_flags` in your `wrangler.json` / `wrangler.toml`.
+Varlock relies on a handful of `node:*` built-ins at runtime, so your worker must enable Cloudflare's Node.js compatibility layer. Add `nodejs_compat` to `compatibilityFlags` in `cloudflare.config.ts` (or `compatibility_flags` in your wrangler config on adapter 14).
 :::
 
 :::caution[Remove `.dev.vars`]
 Varlock manages env injection automatically. Delete any `.dev.vars` file in your project root, or the dev server will error.
 :::
 
-See the [Cloudflare Workers integration docs](/integrations/cloudflare/) for full details on how dev injection, deployment, CI/CD, and `varlock-wrangler` work.
+### `@astrojs/cloudflare` 14 and wrangler
+
+Adapter 14 reads a `wrangler.json` / `wrangler.toml` instead of `cloudflare.config.ts`. No `varlockEnv()` is needed there: keep the adapter setup above, and deploy with [`varlock-wrangler`](/integrations/cloudflare/#varlock-wrangler-cli) so your resolved env is uploaded as Cloudflare vars and secrets:
+
+```diff lang="json" title="package.json" add="varlock-"
+{
+  "scripts": {
+    "deploy": "astro build && varlock-wrangler deploy"
+  }
+}
+```
+
+Adapter 15 refuses to run with a wrangler config and no `cloudflare.config.ts`. When you upgrade, run `npx cf migrate --bundler vite` to convert it, then add `varlockEnv()` and switch the deploy script to `varlock-cf deploy`.
+
+See the [Cloudflare Workers integration docs](/integrations/cloudflare/) for full details on how dev injection, deployment, CI/CD, `varlock-cf`, and `varlock-wrangler` work.
 
 ## Dynamic+public config
 

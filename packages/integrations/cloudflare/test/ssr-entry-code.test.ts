@@ -51,6 +51,19 @@ describe('CLOUDFLARE_SSR_ENTRY_CODE', () => {
     expect(result.encrypted).toBeUndefined();
   });
 
+  it('stays quiet when cloudflare:workers is a stub that throws outside a request (adapter-cloudflare route analysis)', async () => {
+    const code = CLOUDFLARE_SSR_ENTRY_CODE.replace("import('cloudflare:workers')", '__loadWorkers()');
+    const throwingEnv = new Proxy({}, {
+      get() {
+        throw new Error('Cannot access cloudflare:workers in a prerenderable route');
+      },
+    });
+    // eslint-disable-next-line no-new-func
+    const fn = new Function('__loadWorkers', `return (async () => { ${code} })();`);
+    await expect(fn(async () => ({ env: throwingEnv }))).resolves.toBeUndefined();
+    expect((globalThis as any).__varlockLoadedEnv).toBeUndefined();
+  });
+
   it('does not throw when the env was already baked in (prerender / resolved-env)', async () => {
     (globalThis as any).__varlockLoadedEnv = { preset: true };
     const code = CLOUDFLARE_SSR_ENTRY_CODE.replace("import('cloudflare:workers')", '__loadWorkers()');
@@ -61,5 +74,39 @@ describe('CLOUDFLARE_SSR_ENTRY_CODE', () => {
     } finally {
       delete (globalThis as any).__varlockLoadedEnv;
     }
+  });
+});
+
+describe('CLOUDFLARE_SSR_ENTRY_CODE chunked env', () => {
+  const half = Math.ceil(serializedEnv.length / 2);
+  const parts = [serializedEnv.slice(0, half), serializedEnv.slice(half)];
+
+  it('reassembles chunks counted by __VARLOCK_ENV_CHUNKS (varlock-wrangler)', async () => {
+    const result = await runEntryCode({
+      __VARLOCK_ENV_CHUNKS: '2', __VARLOCK_ENV_0: parts[0], __VARLOCK_ENV_1: parts[1],
+    });
+    expect(result.loaded).toEqual(JSON.parse(serializedEnv));
+  });
+
+  it('reassembles chunks pointed at by a varlock:chunked value (varlock-cf)', async () => {
+    const result = await runEntryCode({
+      __VARLOCK_ENV: 'varlock:chunked:2', __VARLOCK_ENV_0: parts[0], __VARLOCK_ENV_1: parts[1],
+    });
+    expect(result.loaded).toEqual(JSON.parse(serializedEnv));
+  });
+
+  it('prefers the varlock:chunked pointer over a stale __VARLOCK_ENV_CHUNKS count', async () => {
+    const result = await runEntryCode({
+      __VARLOCK_ENV: 'varlock:chunked:2',
+      __VARLOCK_ENV_CHUNKS: '5',
+      __VARLOCK_ENV_0: parts[0],
+      __VARLOCK_ENV_1: parts[1],
+    });
+    expect(result.loaded).toEqual(JSON.parse(serializedEnv));
+  });
+
+  it('throws when a pointed-at chunk is missing', async () => {
+    await expect(runEntryCode({ __VARLOCK_ENV: 'varlock:chunked:2', __VARLOCK_ENV_0: parts[0] }))
+      .rejects.toThrow(/missing chunk __VARLOCK_ENV_1/);
   });
 });
