@@ -771,18 +771,7 @@ export class EnvGraph {
     // check for cycles in resolver dependencies. This runs even when another item already has an error:
     // an item on an unmarked cycle waits on itself forever when values are resolved
     const cycles = findGraphCycles(this.graphAdjacencyList);
-    for (const cycleItemKeys of cycles) {
-      for (const itemKey of cycleItemKeys) {
-        const item = this.configSchema[itemKey];
-        item._schemaErrors.push(
-          new SchemaError(
-            cycleItemKeys.length === 1
-              ? 'Item cannot have dependency on itself'
-              : `Dependency cycle detected: (${cycleItemKeys.join(', ')})`,
-          ),
-        );
-      }
-    }
+    for (const cycleItemKeys of cycles) this.markDependencyCycle(cycleItemKeys);
 
     if (hasErrors) return;
     this.checkBootDynamicItems();
@@ -904,6 +893,25 @@ export class EnvGraph {
           { tip: `Reference a value that is fixed before boot instead, or remove @dynamic=boot from ${depList}` },
         ));
       }
+    }
+  }
+
+  /**
+   * Reports a dependency cycle on every item that is part of it.
+   * A cycle can be found twice (during early resolution, then by the check in finishLoad), so each item is only flagged once.
+   */
+  markDependencyCycle(cycleItemKeys: Array<string>) {
+    for (const itemKey of cycleItemKeys) {
+      const item = this.configSchema[itemKey];
+      if (!item || item.isInDependencyCycle) continue;
+      item.isInDependencyCycle = true;
+      item._schemaErrors.push(
+        new SchemaError(
+          cycleItemKeys.length === 1
+            ? 'Item cannot have dependency on itself'
+            : `Dependency cycle detected: (${cycleItemKeys.join(', ')})`,
+        ),
+      );
     }
   }
 
@@ -1078,8 +1086,11 @@ export class EnvGraph {
       }
     }
     for (const itemKey in this.configSchema) {
-      const resErr = this.configSchema[itemKey].resolutionError;
-      if (resErr) resolutionErrors.add(resErr);
+      const item = this.configSchema[itemKey];
+      if (item.resolutionError) resolutionErrors.add(item.resolutionError);
+      for (const err of item.decoratorResolutionErrors) {
+        if (err instanceof ResolutionError) resolutionErrors.add(err);
+      }
     }
     for (const err of resolutionErrors) scrubSensitiveStringsFromError(err, sensitiveStrings);
   }
