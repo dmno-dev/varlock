@@ -374,8 +374,9 @@ export abstract class EnvGraphDataSource {
 
       // check if this item was already early-resolved (used by @currentEnv, @import enabled, or @disable)
       // a later file setting a conflicting value would silently contradict the decision already made
+      // an overridden item (e.g. set in process.env) keeps the override whatever a file says, so nothing can contradict it
       const existingItem = this.graph.configSchema[itemKey];
-      if (existingItem?.isResolved && itemDef.parsedValue !== undefined) {
+      if (existingItem?.isResolved && !existingItem.isOverridden && itemDef.parsedValue !== undefined) {
         // no value (just decorators or empty assignment) is fine — it won't override
         // a static value matching the early-resolved value is also fine
         const isMatchingStatic = itemDef.parsedValue instanceof ParsedEnvSpecStaticValue

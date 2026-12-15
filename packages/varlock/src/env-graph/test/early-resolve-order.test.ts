@@ -273,3 +273,71 @@ describe('early resolve order - error when later file redefines early-resolved i
     },
   }));
 });
+
+// A process env override beats every file, so a file value can never contradict a decision made from it.
+// These schemas load fine without the override, and used to fail only once it was set (typically in CI or prod).
+describe('early resolve order - process env override on an early-resolved item', () => {
+  test('imported file restating the env flag default is fine when the flag is overridden', envFilesTest({
+    files: {
+      '.env.schema': outdent`
+        # @currentEnv=$APP_ENV
+        # @import(./.env.shared)
+        # ---
+        APP_ENV=dev
+        WHICH=none
+      `,
+      '.env.shared': outdent`
+        APP_ENV=dev
+        SHARED=1
+      `,
+      '.env.prod': 'WHICH=prod',
+    },
+    overrideValues: { APP_ENV: 'prod' },
+    expectValues: { APP_ENV: 'prod', WHICH: 'prod', SHARED: 1 },
+  }));
+
+  test('env-specific file setting another flag value is fine when the flag is overridden', envFilesTest({
+    files: {
+      '.env.schema': outdent`
+        # @currentEnv=$APP_ENV
+        # ---
+        APP_ENV=dev
+        WHICH=none
+      `,
+      '.env.prod': outdent`
+        APP_ENV=staging
+        WHICH=prod
+      `,
+    },
+    overrideValues: { APP_ENV: 'prod' },
+    expectValues: { APP_ENV: 'prod', WHICH: 'prod' },
+  }));
+
+  test('imported file restating an item used in an @import enabled condition is fine when it is overridden', envFilesTest({
+    files: {
+      '.env.schema': outdent`
+        # @import(./.env.feat, enabled=not(eq($FEATURE, "off")))
+        # ---
+        FEATURE=on
+      `,
+      '.env.feat': outdent`
+        FEATURE=on
+        FEAT_ITEM=1
+      `,
+    },
+    overrideValues: { FEATURE: 'beta' },
+    expectValues: { FEATURE: 'beta', FEAT_ITEM: 1 },
+  }));
+
+  test('still an error without the override', envFilesTest({
+    files: {
+      '.env.schema': outdent`
+        # @currentEnv=$APP_ENV
+        # ---
+        APP_ENV=dev
+      `,
+      '.env.dev': 'APP_ENV=staging',
+    },
+    expectError: true,
+  }));
+});
