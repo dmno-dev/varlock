@@ -52,11 +52,14 @@ ConfigItemValue = FunctionCall / ObjectLiteral / ArrayLiteral / multiLineString 
 CommentBlock =
   // not sure if we want to treat these as decorators if within comment block?
   comments:(@(DecoratorComment / Comment) _n)+
-  end:(Divider / _n)
+  // the block is closed by a divider, a blank line, or the end of the file
+  // the blank line is consumed here, so it is recorded to be written back out
+  end:(Divider / _ "\n" { return 'blank-line'; } / _ !. { return 'eof'; })
   {
     return new ParsedEnvSpecCommentBlock({
       comments,
       divider: end instanceof ParsedEnvSpecDivider ? end : undefined,
+      endsWithBlankLine: end === 'blank-line',
       _location: location(),
     })
   }

@@ -379,6 +379,11 @@ export class ParsedEnvSpecCommentBlock {
   constructor(public data: {
     comments: Array<ParsedEnvSpecDecoratorComment | ParsedEnvSpecComment>;
     divider: ParsedEnvSpecDivider | null;
+    /**
+     * set when the block was closed by a blank line rather than a divider.
+     * That blank line is what keeps the block from attaching to the item below it, so it must be written back out.
+     */
+    endsWithBlankLine?: boolean;
     _location?: any;
   }) {}
 
@@ -401,6 +406,7 @@ export class ParsedEnvSpecCommentBlock {
     return [
       ...this.data.comments.map((comment) => comment.toString()),
       ...this.data.divider ? [this.data.divider.toString()] : [],
+      ...(!this.data.divider && this.data.endsWithBlankLine) ? [''] : [],
     ].join('\n');
   }
 }
