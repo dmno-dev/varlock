@@ -306,3 +306,75 @@ describe('Cloudflare Workers (cf CLI + vite plugin v2)', () => {
     ],
   });
 });
+
+// Without a Vite config, `cf dev` and `cf build` use wrangler, which reads `cloudflare.config.ts`.
+// `varlockEnv()` declares the env there and the Worker imports `@varlock/cloudflare-integration/init`
+describe('Cloudflare Workers (cf CLI without Vite)', () => {
+  const noViteEnv = new FrameworkTestEnv({
+    testDir: import.meta.dirname,
+    framework: 'cloudflare-cf-cli-no-vite',
+    packageManager: 'pnpm',
+    dependencies: {
+      varlock: 'will-be-replaced',
+      '@varlock/cloudflare-integration': 'will-be-replaced',
+      cf: '^1',
+      wrangler: '^4',
+    },
+    templateFiles: {
+      '.env.schema': 'schemas/.env.schema',
+      '.env.dev': 'schemas/.env.dev',
+      'cloudflare.config.ts': '_base-cf/cloudflare.config.no-vite.ts',
+      'tsconfig.json': '_base-wrangler/tsconfig.json',
+      'src/index.ts': 'workers/no-vite-worker.ts',
+    },
+  });
+  beforeAll(() => noViteEnv.setup(), 180_000);
+  afterAll(() => noViteEnv.teardown());
+
+  noViteEnv.describeDevScenario('cf dev', {
+    command: `cf dev --port ${BASE_PORT + 6}`,
+    readyPattern: /Ready on http/,
+    readyTimeout: 60_000,
+    requests: [
+      {
+        path: '/',
+        bodyAssertions: {
+          shouldContain: [
+            'public_var::public-test-value',
+            'has_sensitive::yes',
+            'toplevel_has_secret::yes',
+            'native_public_var::public-test-value',
+            'native_has_secret::yes',
+          ],
+          shouldNotContain: ['super-secret-value'],
+        },
+      },
+    ],
+    outputAssertions: [
+      {
+        description: 'sensitive value is redacted in console output',
+        shouldContain: ['secret-log-test::'],
+        shouldNotContain: ['super-secret-value'],
+      },
+    ],
+  });
+
+  noViteEnv.describeScenario('varlock-cf deploy --dry-run', {
+    command: 'varlock-cf deploy --dry-run',
+    expectSuccess: true,
+    timeout: 180_000,
+    outputAssertions: [
+      {
+        description: 'plain vars come from the build, secrets are uploaded by varlock-cf',
+        shouldContain: [
+          'Deploying with varlock: 3 vars, 1 secret',
+          'env.PUBLIC_VAR ("public-test-value")',
+          'env.GREETING ("hello-from-cloudflare-config")',
+          'env.SECRET_KEY ("(hidden)")',
+          'env.__VARLOCK_ENV ("(hidden)")',
+        ],
+        shouldNotContain: ['super-secret-value', 'are not in the build'],
+      },
+    ],
+  });
+});

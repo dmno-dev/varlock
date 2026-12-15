@@ -2,6 +2,7 @@
 "@varlock/cloudflare-integration": minor
 "@varlock/vite-integration": patch
 "@varlock/astro-integration": patch
+"@varlock/nuxt-integration": patch
 ---
 
 Support Cloudflare's `cf` CLI:
@@ -13,3 +14,4 @@ Support Cloudflare's `cf` CLI:
 Also fixes:
 - in Vite dev, `ENV` and the native `env` (secrets included) now update after an `.env` edit
 - SvelteKit builds no longer fail when app code imports `cloudflare:workers`
+- the Nuxt module works with Nuxt's Vite server builder (Nuxt on Cloudflare via `cf`), where there is no Nitro

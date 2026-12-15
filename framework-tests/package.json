@@ -14,6 +14,7 @@
     "test:expo": "vitest run frameworks/expo",
     "test:nextjs": "vitest run frameworks/nextjs",
     "test:opennext": "vitest run frameworks/opennext",
+    "test:react-router": "vitest run frameworks/react-router",
     "test:nuxt": "vitest run frameworks/nuxt",
     "test:nuxt-v3": "vitest run frameworks/nuxt/nuxt-v3.test.ts",
     "test:nuxt-v4": "vitest run frameworks/nuxt/nuxt-v4.test.ts",

@@ -248,6 +248,8 @@ Cloudflare's [`cf` CLI](https://github.com/cloudflare/cf) configures Workers wit
 
 </Steps>
 
+`cf init` sets up some frameworks by adding `cloudflare()` to their Vite config. The same swap to `varlockCloudflareVitePlugin()` works there, keeping any options you pass (React Router passes `viteEnvironment: { name: 'ssr' }`). For Nuxt, also see the [Nuxt guide](/integrations/nuxt/#deploying-to-cloudflare-workers). Frameworks whose adapter calls `cloudflare()` for you (Astro, SvelteKit) use [`varlockEnv()`](#declaring-env-in-cloudflareconfigts) instead.
+
 ### How it works
 
 - **In dev** (`cf dev` / `vite dev`): all resolved values are added to the worker's `env` as plain-text bindings, along with the `__VARLOCK_ENV` blob. Nothing is read from `.env` files by Cloudflare's tooling.
@@ -268,7 +270,7 @@ Cloudflare's [`cf` CLI](https://github.com/cloudflare/cf) configures Workers wit
 
 - **SvelteKit with `@sveltejs/adapter-cloudflare` 10 or newer.** The adapter calls `cloudflare()` itself. See the [SvelteKit guide](/integrations/sveltekit/).
 - **Astro with `@astrojs/cloudflare` 15 or newer.** The adapter calls `cloudflare()` itself. See the [Astro guide](/integrations/astro/#deploying-to-cloudflare-workers).
-- **Workers without Vite**, where `cf dev` falls back to the wrangler dev server.
+- **Workers without Vite**, where `cf dev` and `cf build` use wrangler (install `wrangler` as a dev dependency).
 - **A typed native `env`.** The return type is keyed by your schema once [type generation](#type-safety-and-intellisense) is on, so the `env` type `cf` generates from `cloudflare.config.ts` includes your items.
 
 ```ts title="cloudflare.config.ts" ins={2,9}
@@ -297,6 +299,8 @@ Without Vite, nothing injects varlock's runtime into your Worker, so import it f
 import '@varlock/cloudflare-integration/init';
 import { ENV } from 'varlock/env';
 ```
+
+Wrangler's dev server doesn't watch your `.env` files, so restart `cf dev` after editing them.
 
 ### Testing with `@cloudflare/vitest-plugin`
 
