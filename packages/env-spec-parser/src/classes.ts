@@ -41,10 +41,11 @@ export class ParsedEnvSpecStaticValue {
         this.value = autoCoerce(data.rawValue);
       }
     } else {
-      const quoteChar = data.quote.substring(0, 1);
+      // only the delimiter needs escaping, so for a triple-quoted string that is the whole `"""`,
+      // and a lone `\"` inside it is left alone (toString escapes the same way)
       this.value = data.rawValue
         .slice(data.quote.length, -1 * data.quote.length)
-        .replaceAll(`\\${quoteChar}`, quoteChar);
+        .replaceAll(`\\${data.quote}`, data.quote);
     }
   }
 
