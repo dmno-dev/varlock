@@ -2806,3 +2806,52 @@ describe('whitespace trimming', () => {
     });
   });
 });
+
+// An empty string is a value for a string item, but it is not a number, boolean or enum member. Coercion is
+// skipped for empty values, so `""` used to come through as-is: a valid item typed `number | undefined`
+// holding a string. Most often hit by an empty env var overriding a schema default (`PORT=` in a compose file).
+describe('empty string on a non-string type', () => {
+  it.each([
+    ['number'],
+    ['number(isInt=true)'],
+    ['port'],
+    ['boolean'],
+    ['enum(a, b)'],
+    ['enum(1, 2)'],
+  ])('%s: resolves to undefined, not ""', async (type) => {
+    const g = await loadAndResolve(outdent`
+      # @type=${type}
+      QUOTED_EMPTY=""
+      # @type=${type}
+      FROM_OVERRIDE=
+      # @type=${type}
+      FROM_FN=concat("", "")
+    `, { overrideValues: { FROM_OVERRIDE: '' } });
+    for (const key of ['QUOTED_EMPTY', 'FROM_OVERRIDE', 'FROM_FN']) {
+      expect(g.configSchema[key].isValid, key).toBe(true);
+      expect(g.configSchema[key].resolvedValue, key).toBe(undefined);
+    }
+  });
+
+  it('is still rejected when the item is required', async () => {
+    const g = await loadAndResolve(outdent`
+      # @required @type=port
+      PORT=""
+    `);
+    expect(g.configSchema.PORT.isValid).toBe(false);
+    expect(g.configSchema.PORT.validationErrors?.[0]?.constructor.name).toBe('EmptyRequiredValueError');
+  });
+
+  it('string types keep the empty string', async () => {
+    const g = await loadAndResolve(outdent`
+      PLAIN=""
+      # @type=string
+      TYPED=""
+      # @type=url
+      URL=""
+    `);
+    expect(g.configSchema.PLAIN.resolvedValue).toBe('');
+    expect(g.configSchema.TYPED.resolvedValue).toBe('');
+    expect(g.configSchema.URL.resolvedValue).toBe('');
+  });
+});

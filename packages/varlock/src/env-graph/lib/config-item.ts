@@ -8,7 +8,7 @@ import {
   ParsedEnvSpecFunctionCall, ParsedEnvSpecStaticValue,
 } from '@env-spec/parser';
 
-import { EnvGraphDataType, isCompositeCoercedType } from './data-types';
+import { EnvGraphDataType, isCompositeCoercedType, isEmptyStringMissingForCoercedType } from './data-types';
 import { EnvGraph } from './env-graph';
 import {
   CoercionError, EmptyRequiredValueError, ResolutionError, SchemaError,
@@ -1171,11 +1171,11 @@ export class ConfigItem {
 
     // first deal with empty values and checking required
     if (this.resolvedRawValue === undefined || this.resolvedRawValue === '') {
-      // we preserve undefined vs empty string - might want to change this?
-      // EXCEPT for composite types (array/record), where an empty string means "missing" -
-      // preserving '' would misrepresent the item's type, and it must never become an
-      // empty container
-      if (this.resolvedRawValue === '' && isCompositeCoercedType(this.dataType?.coercedType)) {
+      // we preserve undefined vs empty string for string types
+      // EXCEPT for types where '' is not a possible value (number, boolean, enum, array/record...),
+      // where an empty string means "missing" - preserving '' would misrepresent the item's type,
+      // and it must never become an empty container
+      if (this.resolvedRawValue === '' && isEmptyStringMissingForCoercedType(this.dataType?.coercedType)) {
         this.resolvedValue = undefined;
       } else {
         this.resolvedValue = this.resolvedRawValue;
