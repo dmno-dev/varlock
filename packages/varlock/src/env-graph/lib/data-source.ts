@@ -1189,11 +1189,12 @@ export class DirectoryDataSource extends EnvGraphDataSource {
     // An import may have set @currentEnv (e.g. an imported file with @currentEnv=$VAR), or
     // provided the flag item our own @currentEnv=$FLAG was waiting on.
     // Re-check when we had no value, or only the fallback. A real @currentEnv must win
-    // over it, the same way it does when declared in this schema directly.
+    // over it, the same way it does when declared in this schema directly. That includes one
+    // that resolves empty: the re-check still returns the fallback itself when no flag exists,
+    // so the earlier (fallback) value must not be reused here.
     if (!currentEnv || fromFallback) {
-      const { env: resolvedEnv } = await this._resolveCurrentEnv();
+      const { env: finalEnv } = await this._resolveCurrentEnv();
       if (this.loadingError) return;
-      const finalEnv = resolvedEnv || currentEnv;
       if (finalEnv) {
         const envSources = await this._loadEnvSpecificFiles(finalEnv);
         for (const source of envSources) {
