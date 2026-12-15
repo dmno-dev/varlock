@@ -79,6 +79,10 @@ describe('multi-line strings', basicValueTests([
   ['"""\n  hello\n"""', '\n  hello\n'],
   ['```triple backticks\nalso work```', 'triple backticks\nalso work'],
   ['```check `internal` quotes \\```\nare ok```', 'check `internal` quotes ```\nare ok'],
+  // inside triple quotes, only the delimiter itself needs escaping - a lone escaped quote is content (e.g. pasted JSON)
+  ['"""\n{"a": "say \\"hi\\""}\n"""', '\n{"a": "say \\"hi\\""}\n'],
+  ['"""escaped \\""" delimiter\nis ok"""', 'escaped """ delimiter\nis ok'],
+  ['```\n{"a": "say \\"hi\\""}\n```', '\n{"a": "say \\"hi\\""}\n'],
   ['"""triple quotes on one line are not ok"""', new Error()],
   ['"""no end', new Error()],
   ['"""no end\nagain', new Error()],

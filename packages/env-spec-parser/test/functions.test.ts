@@ -216,6 +216,48 @@ describe('ref expansion', functionValueTests({
   },
 }));
 
+describe('literal text around an expansion', functionValueTests({
+  // the text next to an expansion is a piece of a string, not a value of its own,
+  // so it must not be coerced (`undefined`, `true`, ...) or unescaped a second time
+  'text that looks like `undefined` before a ref': {
+    input: outdent`
+      OTHER=bee
+      ITEM=undefined$OTHER
+    `,
+    expected: { ITEM: 'undefinedbee' },
+  },
+  'text that looks like `undefined` after a ref': {
+    input: outdent`
+      OTHER=bee
+      ITEM=\${OTHER}undefined
+    `,
+    expected: { ITEM: 'beeundefined' },
+  },
+  'text that looks like `undefined` before an exec': {
+    input: 'ITEM=undefined$(echo foo)',
+    expected: { ITEM: 'undefinedfoo' },
+  },
+  'escaped quote is decoded the same with or without a ref': {
+    input: outdent`
+      OTHER=bee
+      PLAIN="a\\\\\\"b"
+      ITEM="a\\\\\\"b $OTHER"
+    `,
+    expected: { PLAIN: 'a\\\\"b', ITEM: 'a\\\\"b bee' },
+  },
+  'escaped quote is decoded the same with or without an exec': {
+    input: 'ITEM="a\\\\\\"b $(echo foo)"',
+    expected: { ITEM: 'a\\\\"b foo' },
+  },
+  'default value is still treated as a value': {
+    input: outdent`
+      NUM=\${UNDEF:-12}
+      BOOL=\${UNDEF:-true}
+    `,
+    expected: { NUM: 12, BOOL: true },
+  },
+}));
+
 describe('complex cases', functionValueTests({
   'multiple expansions': {
     input: outdent`

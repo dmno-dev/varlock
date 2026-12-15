@@ -72,23 +72,36 @@ function findExecExpansions(str: string): Array<ExecExpansionMatch> {
   return results;
 }
 
-/** Build a StaticValue from an expansion slice, preserving whitespace when unquoted. */
+/**
+ * Build a StaticValue from a slice of a string that has already been parsed.
+ *
+ * The slice is a piece of a larger string, so it is used exactly as is: it keeps the whitespace
+ * next to a $ref (e.g. `drill -Q $HOST`), it is not unescaped a second time, and it is not coerced
+ * (in `undefined$FOO` the text `undefined` is just text).
+ */
 function staticFromExpansionSlice(
   text: string,
   quote: '"' | "'" | '`' | undefined,
 ): ParsedEnvSpecStaticValue {
-  if (quote) {
-    return new ParsedEnvSpecStaticValue({
-      rawValue: `${quote}${text}${quote}`,
-      quote,
-    });
-  }
-  // Unquoted grammar values trim whitespace. Expansion slices must keep
-  // spaces adjacent to $refs (e.g. `drill -Q $HOST`).
-  return new ParsedEnvSpecStaticValue({
-    rawValue: text,
+  const slice = new ParsedEnvSpecStaticValue({
+    rawValue: quote ? `${quote}${text}${quote}` : text,
+    quote,
     skipTrim: true,
   });
+  slice.value = text;
+  return slice;
+}
+
+/**
+ * Build a StaticValue for the default in `${VAR:-default}`.
+ * Unlike the text around an expansion, an unquoted default is a value of its own, so it is coerced like one.
+ */
+function staticFromExpansionDefault(
+  text: string,
+  quote: '"' | "'" | '`' | undefined,
+): ParsedEnvSpecStaticValue {
+  if (quote) return staticFromExpansionSlice(text, quote);
+  return new ParsedEnvSpecStaticValue({ rawValue: text, skipTrim: true });
 }
 
 
@@ -178,7 +191,7 @@ function expandRefs(staticVal: ParsedEnvSpecStaticValue, mode: 'simple' | 'brack
       parts.push(new ParsedEnvSpecFunctionCall({
         name: 'fallback',
         args: new ParsedEnvSpecFunctionArgs({
-          values: [refFnCall, staticFromExpansionSlice(defaultVal, quote)],
+          values: [refFnCall, staticFromExpansionDefault(defaultVal, quote)],
         }),
       }));
     } else {

@@ -397,7 +397,7 @@ export class CacheStore {
 
     if (Date.now() > entry.e) {
       debug('cache expired for %s', cacheKey);
-      await this.bestEffortDelete(cacheKey);
+      await this.bestEffortDelete(cacheKey, entry);
       return undefined;
     }
 
@@ -408,14 +408,14 @@ export class CacheStore {
       // fine but fails this check
       if (!envelope || typeof envelope !== 'object' || envelope.k !== cacheKey) {
         debug('cache entry key mismatch for %s', cacheKey);
-        await this.bestEffortDelete(cacheKey);
+        await this.bestEffortDelete(cacheKey, entry);
         return undefined;
       }
       return { value: envelope.v, cachedAt: entry.c, expiresAt: entry.e };
     } catch (err) {
       debug('cache decrypt failed for %s: %O', cacheKey, err);
       // corrupt or key mismatch — treat as cache miss
-      await this.bestEffortDelete(cacheKey);
+      await this.bestEffortDelete(cacheKey, entry);
       return undefined;
     }
   }
@@ -655,10 +655,23 @@ export class CacheStore {
     return data;
   }
 
-  /** Delete used for internal housekeeping (expired/corrupt entries) — must not break reads */
-  private async bestEffortDelete(cacheKey: string): Promise<void> {
+  /**
+   * Delete used for internal housekeeping (expired/corrupt entries). It must not break reads.
+   *
+   * The entry was read without the lock, so by the time we hold it another process may have
+   * replaced it with a fresh value. Only the entry we actually saw is removed, otherwise that
+   * process and this one would end up with different values for the same key.
+   */
+  private async bestEffortDelete(cacheKey: string, seenEntry: CacheEntry): Promise<void> {
     try {
-      await this.delete(cacheKey);
+      await this.withFileLock(() => {
+        const data = this.loadFile();
+        const current = data[cacheKey];
+        if (!current) return;
+        if (current.v !== seenEntry.v || current.c !== seenEntry.c || current.e !== seenEntry.e) return;
+        delete data[cacheKey];
+        this.saveFile(data);
+      });
     } catch (err) {
       debug('cache cleanup delete failed for %s: %O', cacheKey, err);
     }

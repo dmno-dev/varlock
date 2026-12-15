@@ -32,6 +32,15 @@ export function isCompositeCoercedType(ct: CoercedType | undefined): boolean {
   return !!ct && typeof ct === 'object' && ('arrayOf' in ct || 'recordOf' in ct);
 }
 
+/**
+ * Whether an empty string should be treated as "no value" for a type.
+ * `""` is a real value for a string, but not for a number, boolean, enum or composite, and keeping
+ * it there would hand out a value that contradicts the item's type.
+ */
+export function isEmptyStringMissingForCoercedType(ct: CoercedType | undefined): boolean {
+  return ct !== undefined && ct !== 'string';
+}
+
 type EnvGraphDataTypeDef<CoerceReturnType, ValidateInputType = FallbackIfUnknown<CoerceReturnType, string>> = {
   /** this will be the name of the type, used to reference it when using it in a schema */
   name: string;

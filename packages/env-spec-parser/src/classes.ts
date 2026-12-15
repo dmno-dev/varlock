@@ -41,10 +41,11 @@ export class ParsedEnvSpecStaticValue {
         this.value = autoCoerce(data.rawValue);
       }
     } else {
-      const quoteChar = data.quote.substring(0, 1);
+      // only the delimiter needs escaping, so for a triple-quoted string that is the whole `"""`,
+      // and a lone `\"` inside it is left alone (toString escapes the same way)
       this.value = data.rawValue
         .slice(data.quote.length, -1 * data.quote.length)
-        .replaceAll(`\\${quoteChar}`, quoteChar);
+        .replaceAll(`\\${data.quote}`, data.quote);
     }
   }
 
@@ -378,6 +379,11 @@ export class ParsedEnvSpecCommentBlock {
   constructor(public data: {
     comments: Array<ParsedEnvSpecDecoratorComment | ParsedEnvSpecComment>;
     divider: ParsedEnvSpecDivider | null;
+    /**
+     * set when the block was closed by a blank line rather than a divider.
+     * That blank line is what keeps the block from attaching to the item below it, so it must be written back out.
+     */
+    endsWithBlankLine?: boolean;
     _location?: any;
   }) {}
 
@@ -400,6 +406,7 @@ export class ParsedEnvSpecCommentBlock {
     return [
       ...this.data.comments.map((comment) => comment.toString()),
       ...this.data.divider ? [this.data.divider.toString()] : [],
+      ...(!this.data.divider && this.data.endsWithBlankLine) ? [''] : [],
     ].join('\n');
   }
 }

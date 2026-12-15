@@ -8,7 +8,7 @@ import {
   ParsedEnvSpecFunctionCall, ParsedEnvSpecStaticValue,
 } from '@env-spec/parser';
 
-import { EnvGraphDataType, isCompositeCoercedType } from './data-types';
+import { EnvGraphDataType, isCompositeCoercedType, isEmptyStringMissingForCoercedType } from './data-types';
 import { EnvGraph } from './env-graph';
 import {
   CoercionError, EmptyRequiredValueError, ResolutionError, SchemaError,
@@ -308,6 +308,10 @@ export class ConfigItem {
   get decoratorSchemaErrors() {
     return _.values(this.allDecorators).flatMap((d) => d.schemaErrors);
   }
+  /** errors from decorators whose value could not be resolved, e.g. `@sensitive=eq(exec(...), "yes")` when the command fails */
+  get decoratorResolutionErrors() {
+    return _.values(this.allDecorators).flatMap((d) => d.resolutionErrors);
+  }
 
   private isProcessed = false;
   async process() {
@@ -322,7 +326,9 @@ export class ConfigItem {
           def.source!, // parsedValue is only set for source-backed defs
           this.envGraph.registeredResolverFunctions,
         );
-        const malformedFnCall = getMalformedFunctionCallError(def.itemDef.parsedValue);
+        const malformedFnCall = getMalformedFunctionCallError(def.itemDef.parsedValue, {
+          registeredResolvers: this.envGraph.registeredResolverFunctions,
+        });
         if (malformedFnCall) this._schemaErrors.push(malformedFnCall);
       }
       await def.itemDef.resolver?.process(this);
@@ -492,8 +498,16 @@ export class ConfigItem {
    * special early resolution helper
    * currently used to resolve the envFlag before everything else has been loaded
    * */
-  async earlyResolve() {
+  async earlyResolve(dependents: ReadonlyArray<ConfigItem> = []) {
     await this.process();
+
+    // This runs before the dependency cycle check in finishLoad, so a cycle has to be caught here,
+    // otherwise we recurse through it forever. Once flagged, the items on it no longer resolve.
+    const cycleStart = dependents.indexOf(this);
+    if (cycleStart !== -1) {
+      this.envGraph.markDependencyCycle(dependents.slice(cycleStart).map((i) => i.key));
+      return;
+    }
 
     // process and resolve any other items our env flag depends on
     for (const depKey of this.dependencyKeys) {
@@ -501,10 +515,13 @@ export class ConfigItem {
       if (!depItem) {
         throw new Error(`eager resolution eror - non-existant dependency: ${depKey}`);
       }
-      await depItem.earlyResolve();
+      await depItem.earlyResolve([...dependents, this]);
     }
     await this.resolve();
   }
+
+  /** set once this item has been reported as part of a dependency cycle */
+  isInDependencyCycle = false;
 
   _isRequired: boolean = true;
   /**
@@ -531,7 +548,7 @@ export class ConfigItem {
 
         const requiredDecoratorVal = await requiredDec.resolve();
         // if we got an error, we'll bail and the error will be checked later
-        if (requiredDec.schemaErrors.some((e) => !e.isWarning)) {
+        if (requiredDec.errors.some((e) => !e.isWarning)) {
           // but we mark as not required so we don't _also_ get required error
           this._isRequired = false;
           return;
@@ -742,7 +759,7 @@ export class ConfigItem {
           return;
         }
         const resolved = await sensitiveDec.resolve() as Record<string, any> | undefined;
-        if (sensitiveDec.schemaErrors.some((e) => !e.isWarning)) return;
+        if (sensitiveDec.errors.some((e) => !e.isWarning)) return;
         this._isSensitive = this.applySensitiveOptions(resolved ?? {});
         this._sensitiveExplicitlySet = true;
         this._sensitiveSource = 'explicit';
@@ -755,7 +772,8 @@ export class ConfigItem {
       }
 
       const sensitiveDecValue = await sensitiveDec.resolve();
-      if (sensitiveDec.schemaErrors.some((e) => !e.isWarning)) return;
+      // if resolving failed we cannot tell, so the item stays sensitive, and the error is reported on the item
+      if (sensitiveDec.errors.some((e) => !e.isWarning)) return;
       if (![true, false, undefined].includes(sensitiveDecValue)) {
         this._schemaErrors.push(new SchemaError('@sensitive/@public must resolve to a boolean or undefined'));
         return;
@@ -964,6 +982,7 @@ export class ConfigItem {
       ...this._typeSpecWarnings,
       ...this.resolverSchemaErrors || [],
       ...this.decoratorSchemaErrors || [],
+      ...this.decoratorResolutionErrors,
       this.resolutionError,
       this.coercionError,
       ...this.validationErrors || [],
@@ -1154,11 +1173,11 @@ export class ConfigItem {
 
     // first deal with empty values and checking required
     if (this.resolvedRawValue === undefined || this.resolvedRawValue === '') {
-      // we preserve undefined vs empty string - might want to change this?
-      // EXCEPT for composite types (array/record), where an empty string means "missing" -
-      // preserving '' would misrepresent the item's type, and it must never become an
-      // empty container
-      if (this.resolvedRawValue === '' && isCompositeCoercedType(this.dataType?.coercedType)) {
+      // we preserve undefined vs empty string for string types
+      // EXCEPT for types where '' is not a possible value (number, boolean, enum, array/record...),
+      // where an empty string means "missing" - preserving '' would misrepresent the item's type,
+      // and it must never become an empty container
+      if (this.resolvedRawValue === '' && isEmptyStringMissingForCoercedType(this.dataType?.coercedType)) {
         this.resolvedValue = undefined;
       } else {
         this.resolvedValue = this.resolvedRawValue;

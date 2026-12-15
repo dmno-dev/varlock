@@ -334,6 +334,40 @@ describe('@currentEnv and .env.* file loading logic', () => {
     expectValues: { APP_ENV: 'dev', X: 'from-dev' },
   }));
 
+  test('imported @currentEnv that resolves empty does not fall back to --env', envFilesTest({
+    files: {
+      '.env.schema': outdent`
+        # @import(./shared/.env.schema)
+        # ---
+        X=none
+      `,
+      'shared/.env.schema': outdent`
+        # @currentEnv=$APP_ENV
+        # ---
+        # @optional
+        APP_ENV=
+      `,
+      '.env.prod': 'X=from-prod',
+    },
+    fallbackEnv: 'prod',
+    expectValues: { APP_ENV: undefined, X: 'none' },
+  }));
+
+  test('local @currentEnv that resolves empty does not fall back to --env', envFilesTest({
+    files: {
+      '.env.schema': outdent`
+        # @currentEnv=$APP_ENV
+        # ---
+        # @optional
+        APP_ENV=
+        X=none
+      `,
+      '.env.prod': 'X=from-prod',
+    },
+    fallbackEnv: 'prod',
+    expectValues: { APP_ENV: undefined, X: 'none' },
+  }));
+
   test('imported @currentEnv does not propagate when the partial import excludes the flag', envFilesTest({
     files: {
       '.env.schema': outdent`
