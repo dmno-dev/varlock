@@ -49,6 +49,7 @@ Values may be static, or set using [functions](/reference/functions/), which can
 - Unquoted values will be parsed as a number/boolean/undefined where possible (`ITEM=foo` -> `"foo"`, while `ITEM=true` -> `true`), however data-types may further coerce values
 - No value (undefined) and empty string ("") are distinct
   - `ITEM=` sets no value at all, so in a higher-precedence file it does not override a value from a lower-precedence one. Use `ITEM=""` to override with an empty string
+  - an empty string only stays an empty string on a string item. On an item with a non-string [data type](/reference/data-types/) (`number`, `boolean`, `port`, `enum`, `array`, etc.) there is no valid empty value, so `""` is treated as no value and the item resolves to undefined. For example, an empty env var (`PORT=` in the shell) overrides a schema default, and the item then resolves to undefined rather than `""`
   - this holds through injection too: an item that resolves to undefined is left out of `process.env` entirely (so `process.env.MY_VAR ?? 'fallback'` works), while an explicit `""` is injected as an empty string. See [`@injectUndefinedAsEmpty`](/reference/root-decorators/#injectundefinedasempty) if you want dotenv-style empty-string injection instead.
 
 ```env-spec title=".env.schema"
