@@ -37,15 +37,12 @@ function stripQuotes(raw: string): string {
 function extractDirectives(content: string): {
   imports: Array<string>,
   plugins: Array<string>,
-  directiveLines: Array<string>,
 } {
   const imports: Array<string> = [];
   const plugins: Array<string> = [];
-  const directiveLines: Array<string> = [];
   const norm = content.replace(/\r\n/g, '\n');
   for (const m of norm.matchAll(/^[ \t]*#[ \t]*@(import|plugin)[ \t]*\(([\s\S]*?)\)/gm)) {
     const kind = m[1];
-    directiveLines.push(m[0].trim());
     const firstArg = m[2].split(',')[0]?.trim();
     if (!firstArg) continue;
     const spec = stripQuotes(firstArg);
@@ -53,7 +50,7 @@ function extractDirectives(content: string): {
     if (kind === 'import') imports.push(spec);
     else plugins.push(spec);
   }
-  return { imports, plugins, directiveLines };
+  return { imports, plugins };
 }
 
 function collectProjectSchemas(projectDir: string, configFileName: string): Array<string> {
@@ -175,24 +172,85 @@ export type DynamicConfigState = {
   watchedFiles: Array<string>,
 };
 
-export function computeDynamicConfig(
+export type FindConflictingProcessEnvAugmentation = (opts: {
+  dirs: Array<string>,
+  outputPath: string,
+}) => Promise<string | undefined>;
+
+export type DynamicConfigOptions = {
+  /** true when transform() decides whether to emit the `process.env` augmentation (full mode, exposeEnv != local) */
+  checkProcessEnvConflict?: boolean,
+  /** varlock's own detector; required when checkProcessEnvConflict is true */
+  findConflictingProcessEnvAugmentation?: FindConflictingProcessEnvAugmentation,
+};
+
+const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const;
+
+// `scripts`, `version`, `description` etc. never change what the mapper emits, so only dependency fields are hashed
+function packageJsonSnapshot(text: string): string {
+  try {
+    const pkg = JSON.parse(text) as Record<string, unknown> | null;
+    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) return text;
+    const snap: Record<string, Record<string, unknown>> = {};
+    for (const field of DEPENDENCY_FIELDS) {
+      const deps = pkg[field];
+      if (!deps || typeof deps !== 'object' || Array.isArray(deps)) continue;
+      const sorted: Record<string, unknown> = {};
+      for (const name of Object.keys(deps).sort()) sorted[name] = (deps as Record<string, unknown>)[name];
+      snap[field] = sorted;
+    }
+    return JSON.stringify(snap);
+  } catch {
+    return text;
+  }
+}
+
+// `.env*` files directly inside a directory `@import`, sorted
+function listEnvFiles(dir: string): Array<string> {
+  try {
+    return fs.readdirSync(dir)
+      .filter((name) => name.startsWith('.env') && isRegularFile(path.join(dir, name)))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+// `.d.ts` files next to a schema other than the mapper-irrelevant env.d.ts: any of them may declare NodeJS.ProcessEnv
+function listProcessEnvCandidates(dir: string): Array<string> {
+  try {
+    return fs.readdirSync(dir)
+      .filter((name) => name.endsWith('.d.ts') && name !== 'env.d.ts' && isRegularFile(path.join(dir, name)))
+      .map((name) => path.join(dir, name))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+// remote / package specifiers (`https://`, `npm:`) are not file paths
+const NON_PATH_SPEC = /^[a-z][a-z0-9+.-]+:/i;
+
+export async function computeDynamicConfig(
   projectDir: string,
   configFileName: string,
   optionsKey: string,
-): DynamicConfigState {
+  opts: DynamicConfigOptions = {},
+): Promise<DynamicConfigState> {
   const rootSchemas = collectProjectSchemas(projectDir, configFileName);
   const visitedSchemas = new Set<string>();
   const importedFiles = new Map<string, string>();
-  const rootDirectives = new Map<string, string>();
+  const rootSchemaTexts = new Map<string, string>();
   const pluginFiles = new Map<string, string>();
+  const missingImports = new Set<string>();
+  const importedDirListings = new Map<string, string>();
   const watched = new Set<string>();
 
+  // always watched, even when absent: creating it later must reload the project
   const rootPkgJson = path.resolve(projectDir, 'package.json');
+  watched.add(rootPkgJson);
   const rootPkgText = readRegularFile(rootPkgJson);
-  if (rootPkgText !== undefined) {
-    watched.add(rootPkgJson);
-    pluginFiles.set(rootPkgJson, rootPkgText);
-  }
+  const rootPkgSnapshot = rootPkgText === undefined ? 'missing' : `present:${packageJsonSnapshot(rootPkgText)}`;
 
   const visitSchema = (schemaPath: string, isRoot: boolean) => {
     const abs = path.resolve(schemaPath);
@@ -203,25 +261,33 @@ export function computeDynamicConfig(
     if (visitedSchemas.has(abs)) return;
     visitedSchemas.add(abs);
 
-    const { imports, plugins, directiveLines } = extractDirectives(text);
-    if (isRoot) rootDirectives.set(abs, directiveLines.join('\n'));
+    const { imports, plugins } = extractDirectives(text);
+    // the whole root schema text, not just its directives: companion value files (.env.local) are validated
+    // against it, and their transform cache is keyed on their own content only
+    if (isRoot) rootSchemaTexts.set(abs, text);
 
     const dir = path.dirname(abs);
     for (const imp of imports) {
+      if (NON_PATH_SPEC.test(imp)) continue;
       const target = path.resolve(dir, imp);
+      // tsgo matches watchedFiles by exact path, so a target that does not exist yet must be watched too
+      watched.add(target);
+      let st: fs.Stats | undefined;
       try {
-        const st = fs.statSync(target);
-        if (st.isDirectory()) {
-          for (const ent of fs.readdirSync(target, { withFileTypes: true })) {
-            if (ent.isFile() && ent.name.startsWith('.env')) {
-              visitSchema(path.join(target, ent.name), false);
-            }
-          }
-        } else if (st.isFile()) {
-          visitSchema(target, false);
-        }
+        st = fs.statSync(target);
       } catch {
-        // Missing target; ignore without failing openProject
+        st = undefined;
+      }
+      if (!st) {
+        missingImports.add(target);
+      } else if (st.isDirectory()) {
+        const names = listEnvFiles(target);
+        importedDirListings.set(target, names.join('\0'));
+        for (const name of names) visitSchema(path.join(target, name), false);
+        // creating any of the standard files later must reload the project (exact-path watch)
+        for (const std of ['.env.schema', '.env', '.env.local']) watched.add(path.join(target, std));
+      } else if (st.isFile()) {
+        visitSchema(target, false);
       }
     }
 
@@ -239,16 +305,40 @@ export function computeDynamicConfig(
 
   for (const rs of rootSchemas) visitSchema(rs, true);
 
+  // transform() skips the `process.env` augmentation when a foreign .d.ts already declares NodeJS.ProcessEnv
+  const processEnvConflicts = new Map<string, string>();
+  if (opts.checkProcessEnvConflict) {
+    const find = opts.findConflictingProcessEnvAugmentation;
+    if (!find) throw new Error('computeDynamicConfig: checkProcessEnvConflict requires findConflictingProcessEnvAugmentation');
+    const schemaDirs = new Set(rootSchemas.map((rs) => path.dirname(rs)));
+    if (schemaDirs.size === 0) schemaDirs.add(path.resolve(projectDir));
+    for (const schemaDir of schemaDirs) {
+      const conflictPath = await find({ dirs: [schemaDir], outputPath: path.join(schemaDir, 'env.d.ts') });
+      processEnvConflicts.set(schemaDir, conflictPath ?? '');
+      for (const dts of listProcessEnvCandidates(schemaDir)) watched.add(dts);
+    }
+  }
+
   const hash = createHash('sha256');
-  hash.update(`v1\0${optionsKey}\0`);
-  for (const p of [...rootDirectives.keys()].sort()) {
-    hash.update(`root:${p}\0${rootDirectives.get(p)}\0`);
+  hash.update(`v2\0${optionsKey}\0`);
+  hash.update(`rootpkg:${rootPkgJson}\0${rootPkgSnapshot}\0`);
+  for (const p of [...rootSchemaTexts.keys()].sort()) {
+    hash.update(`root:${p}\0${rootSchemaTexts.get(p)}\0`);
   }
   for (const p of [...importedFiles.keys()].sort()) {
     hash.update(`import:${p}\0${importedFiles.get(p)}\0`);
   }
+  for (const p of [...missingImports].sort()) {
+    hash.update(`missing:${p}\0`);
+  }
+  for (const p of [...importedDirListings.keys()].sort()) {
+    hash.update(`dir:${p}\0${importedDirListings.get(p)}\0`);
+  }
   for (const p of [...pluginFiles.keys()].sort()) {
     hash.update(`plugin:${p}\0${pluginFiles.get(p)}\0`);
+  }
+  for (const d of [...processEnvConflicts.keys()].sort()) {
+    hash.update(`conflict:${d}\0${processEnvConflicts.get(d)}\0`);
   }
 
   return {

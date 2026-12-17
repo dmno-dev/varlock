@@ -554,6 +554,290 @@ describe('TS 7.1 #65446 dynamicConfig + watchedFiles', () => {
   });
 });
 
+/** the built mapper over stdio JSON-RPC, for tests that only look at `openProject` results */
+async function startMapperRpc() {
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, [path.join(PKG_DIR, 'dist/server.mjs')], { cwd: PKG_DIR });
+  let buf = Buffer.alloc(0);
+  const pending = new Map<number, (msg: any) => void>();
+  child.stdin.on('error', () => undefined);
+  child.stdout.on('data', (chunk: Buffer) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (true) {
+      const str = buf.toString('utf8');
+      const m = /Content-Length: (\d+)\r\n\r\n/.exec(str);
+      if (!m) break;
+      const headerBytes = Buffer.byteLength(str.slice(0, m.index + m[0].length), 'utf8');
+      const len = Number(m[1]);
+      if (buf.length < headerBytes + len) break;
+      const msg = JSON.parse(buf.subarray(headerBytes, headerBytes + len).toString('utf8'));
+      buf = buf.subarray(headerBytes + len);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)!(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+  let seq = 1;
+  const rpc = (method: string, params: unknown) => new Promise<any>((resolve) => {
+    const id = seq++;
+    pending.set(id, resolve);
+    const body = JSON.stringify({
+      jsonrpc: '2.0', id, method, params,
+    });
+    child.stdin.write(`Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`);
+  });
+  await rpc('initialize', { positionEncodings: ['utf-16'] });
+  let handles = 0;
+  const openProject = async (dir: string, options: Record<string, unknown> = {}) => {
+    const res = await rpc('openProject', {
+      configFileName: path.join(dir, 'tsconfig.json'), projectHandle: `h${++handles}`, compilerOptions: {}, options,
+    });
+    return res.result as { configIdentity: string, watchedFiles: Array<string> };
+  };
+  return { openProject, close: () => child.kill() };
+}
+
+describe('dynamicConfig soundness (configIdentity + watchedFiles, exact-path watching)', () => {
+  it('watches an @import target that does not exist yet, and creating it (even empty) changes configIdentity', async () => {
+    const dir = makeProject({
+      '.env.schema': '# @import(./.env.shared)\n# @defaultSensitive=false\n# ---\nAPP_NAME=demo\n',
+    });
+    const mapper = await startMapperRpc();
+    try {
+      const before = await mapper.openProject(dir);
+      expect(before.watchedFiles).toContain(path.join(dir, '.env.shared'));
+
+      fs.writeFileSync(path.join(dir, '.env.shared'), '');
+      const after = await mapper.openProject(dir);
+      expect(after.watchedFiles).toContain(path.join(dir, '.env.shared'));
+      expect(after.configIdentity).not.toBe(before.configIdentity);
+    } finally {
+      mapper.close();
+    }
+  });
+
+  it('updates ENV live in the TS 7.1 LSP when a missing @import target is created', async () => {
+    const { spawn } = await import('node:child_process');
+    const idxText = "import { ENV } from 'varlock/env';\nexport const p: number = ENV.SHARED_PORT;\n";
+    const dir = makeProject({
+      '.env.schema': '# @import(./.env.shared)\n# @defaultSensitive=false\n# ---\nAPP_NAME=demo\n',
+      'src/index.ts': idxText,
+    });
+
+    const child = spawn(TSC, ['--lsp', '--stdio'], { cwd: dir });
+    let buf = Buffer.alloc(0);
+    const pending = new Map<number, (msg: any) => void>();
+    const registeredGlobs: Array<string> = [];
+    const globWaiters: Array<() => void> = [];
+    child.stdin.on('error', () => undefined);
+    const writeMsg = (msg: unknown) => {
+      if (child.killed || child.stdin.destroyed || !child.stdin.writable) return;
+      const body = JSON.stringify(msg);
+      child.stdin.write(`Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`);
+    };
+    const waitForGlob = (glob: string, timeoutMs = 5_000) => {
+      if (registeredGlobs.includes(glob)) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for watchedFiles glob ${glob}; saw: ${JSON.stringify(registeredGlobs)}`));
+        }, timeoutMs);
+        globWaiters.push(() => {
+          if (registeredGlobs.includes(glob)) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+    };
+    child.stdout.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const str = buf.toString('utf8');
+        const m = /Content-Length: (\d+)\r\n\r\n/.exec(str);
+        if (!m) break;
+        const headerBytes = Buffer.byteLength(str.slice(0, m.index + m[0].length), 'utf8');
+        const len = Number(m[1]);
+        if (buf.length < headerBytes + len) break;
+        const msg = JSON.parse(buf.subarray(headerBytes, headerBytes + len).toString('utf8'));
+        buf = buf.subarray(headerBytes + len);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          pending.get(msg.id)!(msg);
+          pending.delete(msg.id);
+        } else if (msg.method === 'client/registerCapability') {
+          for (const reg of msg.params?.registrations ?? []) {
+            for (const w of reg.registerOptions?.watchers ?? []) {
+              if (typeof w.globPattern === 'string') registeredGlobs.push(w.globPattern);
+            }
+          }
+          for (const notify of globWaiters) notify();
+          writeMsg({ jsonrpc: '2.0', id: msg.id, result: null });
+        }
+      }
+    });
+    let seq = 1;
+    const rpc = (method: string, params: unknown) => new Promise<any>((resolve) => {
+      const id = seq++;
+      pending.set(id, resolve);
+      writeMsg({
+        jsonrpc: '2.0', id, method, params,
+      });
+    });
+    const diagnosticMessages = async (uri: string) => {
+      const res = await rpc('textDocument/diagnostic', { textDocument: { uri } });
+      return (res.result?.items ?? []).map((d: { message: string }) => d.message) as Array<string>;
+    };
+
+    try {
+      const rootUri = `file://${dir}`;
+      await rpc('initialize', {
+        processId: process.pid,
+        rootUri,
+        initializationOptions: { runExternalCode: true },
+        capabilities: {
+          workspace: { didChangeWatchedFiles: { dynamicRegistration: true } },
+          textDocument: { diagnostic: {} },
+        },
+      });
+      writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
+      writeMsg({
+        jsonrpc: '2.0',
+        method: 'textDocument/didOpen',
+        params: {
+          textDocument: {
+            uri: `${rootUri}/src/index.ts`, languageId: 'typescript', version: 1, text: idxText,
+          },
+        },
+      });
+
+      // SHARED_PORT does not exist yet, so the use in src/index.ts is an error
+      const before = await diagnosticMessages(`${rootUri}/src/index.ts`);
+      expect(before.some((m) => m.includes('SHARED_PORT'))).toBe(true);
+      // the missing target is watched from the start
+      await waitForGlob(path.join(dir, '.env.shared'));
+
+      fs.writeFileSync(
+        path.join(dir, '.env.shared'),
+        '# @defaultSensitive=false\n# ---\n# @type=port @required\nSHARED_PORT=4000\n',
+      );
+      writeMsg({
+        jsonrpc: '2.0',
+        method: 'workspace/didChangeWatchedFiles',
+        params: { changes: [{ uri: `${rootUri}/.env.shared`, type: 1 }] },
+      });
+
+      let after: Array<string> = before;
+      for (let i = 0; i < 20; i++) {
+        after = await diagnosticMessages(`${rootUri}/src/index.ts`);
+        if (after.length === 0) break;
+        await new Promise<void>((res) => {
+          setTimeout(() => res(), 200);
+        });
+      }
+      expect(after).toEqual([]);
+    } finally {
+      child.kill();
+    }
+  });
+
+  it('watches the existing .env* files and standard candidates of a directory @import, and a new .env.extra changes configIdentity', async () => {
+    const dir = makeProject({
+      '.env.schema': '# @import(./env/)\n# @defaultSensitive=false\n# ---\nAPP_NAME=demo\n',
+      'env/.env.base': '# @defaultSensitive=false\n# ---\nBASE=1\n',
+    });
+    const mapper = await startMapperRpc();
+    try {
+      const before = await mapper.openProject(dir);
+      expect(before.watchedFiles).toContain(path.join(dir, 'env/.env.base'));
+      for (const std of ['.env.schema', '.env', '.env.local']) {
+        expect(before.watchedFiles).toContain(path.join(dir, 'env', std));
+      }
+
+      fs.writeFileSync(path.join(dir, 'env/.env.extra'), '');
+      const after = await mapper.openProject(dir);
+      expect(after.watchedFiles).toContain(path.join(dir, 'env/.env.extra'));
+      expect(after.configIdentity).not.toBe(before.configIdentity);
+    } finally {
+      mapper.close();
+    }
+  });
+
+  it('tracks a conflicting NodeJS.ProcessEnv .d.ts only when the process.env augmentation can be emitted', async () => {
+    const dir = makeProject({
+      '.env.schema': '# @defaultSensitive=false\n# ---\nAPP_NAME=demo\n',
+      'env.d.ts': 'export {};\n',
+      'global.d.ts': 'export {};\n',
+    });
+    const conflicting = 'declare namespace NodeJS {\n  interface ProcessEnv {\n    FOO?: string;\n  }\n}\n';
+    const globalDts = path.join(dir, 'global.d.ts');
+    const mapper = await startMapperRpc();
+    try {
+      const full = { mode: 'full', exposeEnv: 'global' };
+      const typesOnly = { mode: 'types-only', exposeEnv: 'global' };
+      const local = { mode: 'full', exposeEnv: 'local' };
+
+      const fullBefore = await mapper.openProject(dir, full);
+      const typesOnlyBefore = await mapper.openProject(dir, typesOnly);
+      const localBefore = await mapper.openProject(dir, local);
+      expect(fullBefore.watchedFiles).toContain(globalDts);
+      expect(fullBefore.watchedFiles).not.toContain(path.join(dir, 'env.d.ts'));
+      expect(typesOnlyBefore.watchedFiles).not.toContain(globalDts);
+      expect(localBefore.watchedFiles).not.toContain(globalDts);
+
+      fs.writeFileSync(globalDts, conflicting);
+      const fullConflict = await mapper.openProject(dir, full);
+      expect(fullConflict.configIdentity).not.toBe(fullBefore.configIdentity);
+      expect((await mapper.openProject(dir, typesOnly)).configIdentity).toBe(typesOnlyBefore.configIdentity);
+      expect((await mapper.openProject(dir, local)).configIdentity).toBe(localBefore.configIdentity);
+
+      fs.rmSync(globalDts);
+      const fullRemoved = await mapper.openProject(dir, full);
+      expect(fullRemoved.configIdentity).not.toBe(fullConflict.configIdentity);
+    } finally {
+      mapper.close();
+    }
+  });
+
+  it('changes configIdentity when a type in .env.schema changes without touching @import/@plugin', async () => {
+    const schema = (type: string) => `# @defaultSensitive=false\n# ---\n# @type=${type}\nPORT=3000\n`;
+    const dir = makeProject({ '.env.schema': schema('port') });
+    const mapper = await startMapperRpc();
+    try {
+      const before = await mapper.openProject(dir);
+      fs.writeFileSync(path.join(dir, '.env.schema'), schema('string'));
+      const after = await mapper.openProject(dir);
+      expect(after.configIdentity).not.toBe(before.configIdentity);
+    } finally {
+      mapper.close();
+    }
+  });
+
+  it('ignores root package.json fields other than dependencies in configIdentity', async () => {
+    const pkg = (scripts: Record<string, string>, deps: Record<string, string>) => JSON.stringify({
+      name: 'app', version: '1.0.0', scripts, dependencies: deps,
+    });
+    const dir = makeProject({
+      '.env.schema': '# @defaultSensitive=false\n# ---\nAPP_NAME=demo\n',
+      'package.json': pkg({ build: 'tsc' }, { varlock: '1.0.0' }),
+    });
+    const mapper = await startMapperRpc();
+    try {
+      const before = await mapper.openProject(dir);
+      expect(before.watchedFiles).toContain(path.join(dir, 'package.json'));
+
+      fs.writeFileSync(path.join(dir, 'package.json'), pkg({ build: 'tsc -b', test: 'vitest' }, { varlock: '1.0.0' }));
+      const scriptsEdited = await mapper.openProject(dir);
+      expect(scriptsEdited.configIdentity).toBe(before.configIdentity);
+
+      fs.writeFileSync(path.join(dir, 'package.json'), pkg({ build: 'tsc -b', test: 'vitest' }, { varlock: '1.0.1' }));
+      const depsEdited = await mapper.openProject(dir);
+      expect(depsEdited.configIdentity).not.toBe(before.configIdentity);
+    } finally {
+      mapper.close();
+    }
+  });
+});
+
 describe('TS 7.1 #65565 JSON-RPC protocol conformance', () => {
   it('conforms initialize, openProject, transform, optionDiagnostics, and closeProject to contentmapper.schema.json', async () => {
     const { spawn } = await import('node:child_process');

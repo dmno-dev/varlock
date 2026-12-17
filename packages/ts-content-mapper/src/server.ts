@@ -12,7 +12,8 @@
 // The graph is built in varlock's shape mode (shape.ts): no shell commands, secret stores, network or
 // root decorator execute().
 //
-// Debugging: VARLOCK_MAPPER_LOG=<file> appends one line per transform (tsc drops mapper stderr),
+// Debugging: TS 7.1's native TS_CONTENT_MAPPER_DEBUG (CLI) and the LSP Trace log level forward mapper stderr and
+// JSON-RPC traffic (#65582). VARLOCK_MAPPER_LOG=<file> appends one line per transform (works with any TS 7.x),
 // VARLOCK_MAPPER_DUMP=<dir> writes the canonical and supplemental virtual files.
 /* eslint-disable no-bitwise -- SpanMapFeature values are bit flags */
 import { createHash } from 'node:crypto';
@@ -460,7 +461,7 @@ function validateOptions(raw: MapperOptions | undefined): {
 
 runContentMapper<MapperOptions, Project>({
   diagnosticSource: 'varlock',
-  openProject(params) {
+  async openProject(params) {
     const projectDir = params.configFileName ? path.dirname(path.resolve(params.configFileName)) : process.cwd();
     const { projectOpts, optionDiagnostics } = validateOptions(params.options);
     const project: Project = {
@@ -472,10 +473,16 @@ runContentMapper<MapperOptions, Project>({
       [projectDir, path.join(projectDir, 'src'), path.join(projectDir, 'types')],
       project,
     );
-    const { configIdentity, watchedFiles } = computeDynamicConfig(
+    // transform() consults findConflictingProcessEnvAugmentation in exactly this case, so its answer is part of
+    // the project's identity and the conflicting .d.ts files must be watched
+    const { configIdentity, watchedFiles } = await computeDynamicConfig(
       projectDir,
       params.configFileName,
       JSON.stringify(projectOpts),
+      {
+        checkProcessEnvConflict: projectOpts.mode !== 'types-only' && projectOpts.exposeEnv !== 'local',
+        findConflictingProcessEnvAugmentation,
+      },
     );
     return {
       project,

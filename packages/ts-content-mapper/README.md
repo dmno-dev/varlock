@@ -41,7 +41,7 @@ The example's [`tsconfig.json`](./example/tsconfig.json):
 ```
 
 - **Manifest `extensions` + `include` (`#65047`)**: `package.json` declares `"extensions": [".schema"]` under `typescript.contentMapper`, so `tsconfig.json` does not need to repeat `"extensions"` on TypeScript `7.1`+. The mapper's `"include"` narrows `.schema` files to `.env.schema` and named `*.env.schema` files without claiming unrelated `*.schema` files. (Note: TypeScript's top-level `include` skips dotfiles unless `**/.env.schema` or `.env.schema` is listed alongside `**/*.env.schema`.)
-- **Dynamic config + watch mode (`#65446`)**: `package.json` declares `"dynamicConfig": true`. `openProject` hashes `@import`ed schema files, resolved plugin `package.json` / `plugin-manifest.json` files, and `@import`/`@plugin` root headers into `configIdentity`, and returns them in `watchedFiles`, so editing an `@import`ed `.env.schema` under `tsc --watch --runExternalCode` updates `ENV` types live.
+- **Dynamic config + watch mode (`#65446`)**: `package.json` declares `"dynamicConfig": true`. `openProject` hashes the root schemas, `@import`ed schema files (including `@import` targets that do not exist yet, and the `.env*` listing of directory imports), resolved plugin `package.json` / `plugin-manifest.json` files, the dependency fields of the root `package.json`, and, when the `process.env` augmentation can be emitted (`mode: full`, `exposeEnv: global`), which `.d.ts` file next to a schema already declares `NodeJS.ProcessEnv`. These files are returned in `watchedFiles`, so editing or creating them under `tsc --watch --runExternalCode` or the TS 7.1 language server updates `ENV` types live, and `tsc --incremental` / `tsc -b` never reuse a stale transform cache. TypeScript matches `watchedFiles` by exact path, so a directory import also watches the standard `.env.schema`, `.env` and `.env.local` paths inside it.
 - **Single source of truth**: Type emission reuses varlock's own `collectTypeGenItems`, `resolveFieldTypes`, `generateTsTypesSrc`, and `findConflictingProcessEnvAugmentation`, with each key mapped back to its line in the schema for hover, go to definition, find references, and F2 rename.
 - **Modes (`mode`)**:
   - `"full"` (default): runs `repair.ts` + `schema-api.ts` + `lower.ts` to check schema decorators/resolvers/values in `.env.schema` alongside `ENV` type emission.
@@ -56,7 +56,7 @@ The example's [`tsconfig.json`](./example/tsconfig.json):
 - **Shape mode**: The schema is loaded with `new EnvGraph({ mode: 'shape' })`: `exec()` and other non-pure resolvers are not run, root decorators are not executed, plugins are never downloaded, and `process.env` is ignored.
 - **Leftover `env.d.ts` guard**: If an existing generated `env.d.ts` in the project directory declares `declare module '<envModule>'`, the mapper logs a warning to `stderr` and `VARLOCK_MAPPER_LOG` so stale generated types do not silently shadow the mapper's augmentation.
 - **Sensitive values**: Values of `@sensitive` items are never copied into the virtual TypeScript.
-- **Debugging**: `VARLOCK_MAPPER_LOG=<file>` appends one line per transform (`tsc` drops mapper stderr), and `VARLOCK_MAPPER_DUMP=<dir>` writes the virtual files.
+- **Debugging**: on TS 7.1, `TS_CONTENT_MAPPER_DEBUG` (CLI) and the LSP Trace log level forward the mapper's `stderr` and its JSON-RPC traffic natively (`#65582`). `VARLOCK_MAPPER_LOG=<file>` appends one line per transform, and `VARLOCK_MAPPER_DUMP=<dir>` writes the virtual files.
 
 ## Versions
 
