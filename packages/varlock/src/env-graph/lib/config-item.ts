@@ -20,7 +20,7 @@ import type { CacheHitInfo } from './resolution-context';
 import { EnvGraphDataSource } from './data-source';
 import {
   convertParsedValueToResolvers, getMalformedFunctionCallError, type ResolvedValue, Resolver, StaticValueResolver,
-  ArrayLiteralResolver, ObjectLiteralResolver,
+  ArrayLiteralResolver, ObjectLiteralResolver, errorsFromUnknownInput,
 } from './resolver';
 import { buildTypeSpecPlan, coercedTypesMatch, type TypeSpecPlan } from './type-decorator';
 import { ItemDecoratorInstance } from './decorators';
@@ -38,6 +38,13 @@ export type ConfigItemDef = {
 export type ConfigItemDefAndSource = {
   itemDef: ConfigItemDef;
   source?: EnvGraphDataSource;
+  /** position in `sortedDefinitionSources` (lower wins), undefined for internal defs, which come last */
+  precedence?: number;
+  /**
+   * @internal shape mode: a normal load might not include this definition, because the source (or the
+   * import it is reached through) is only in the graph while its enabling condition is unknown
+   */
+  isPresenceUnknown?: boolean;
 };
 
 
@@ -100,14 +107,38 @@ export class ConfigItem {
     // we may want to cache the definition list at some point when loading is complete
     // although we need it to be dynamic during the loading process when doing any early resolution of the envFlag
     const defs: Array<ConfigItemDefAndSource> = [];
-    for (const { source, filterNode } of this.envGraph.sortedDefinitionSources) {
+    const isShape = this.envGraph.mode === 'shape';
+    for (const [precedence, { source, filterNode }] of this.envGraph.sortedDefinitionSources.entries()) {
       if (!source.configItemDefs[this.key]) continue;
       if (source.disabled) continue;
       if (filterNode && !filterNode.isKeyImported(this.key)) continue;
-      defs.push({ itemDef: source.configItemDefs[this.key], source });
+      defs.push({
+        itemDef: source.configItemDefs[this.key],
+        source,
+        precedence,
+        // a re-import (diamond) can be conditional even when the original source is not
+        isPresenceUnknown: isShape && (
+          source.isPresenceUnknownInShapeLoad || !!filterNode?.isPresenceUnknownInShapeLoad
+        ),
+      });
     }
     defs.push(...this._internalDefs);
     return defs;
+  }
+
+  /** shape mode: whether a normal load might not include this definition at all */
+  private isDefPresenceUnknown(def: ConfigItemDefAndSource) {
+    return this.envGraph.mode === 'shape' && !!(def.isPresenceUnknown || def.source?.isPresenceUnknownInShapeLoad);
+  }
+
+  /**
+   * shape mode: every definition of this item is in a source a normal load might skip, so the item might
+   * not exist at all
+   */
+  private get isPresenceUnknownEverywhereInShapeLoad() {
+    if (this.envGraph.mode !== 'shape') return false;
+    const defs = this.defs;
+    return defs.length > 0 && defs.every((def) => this.isDefPresenceUnknown(def));
   }
 
   /**
@@ -298,15 +329,29 @@ export class ConfigItem {
   /** deprecation findings from the type spec - filled at plan time and again at the final build */
   private _typeSpecWarnings: Array<SchemaError> = [];
 
+  /** @internal shape mode: item decorators coming from definitions a normal load might skip */
+  private _unknownPresenceDecorators = new WeakSet<ItemDecoratorInstance>();
+
+  /** shape mode: whether a normal load might not include this decorator at all */
+  private isDecoratorPresenceUnknown(dec?: ItemDecoratorInstance) {
+    return this.envGraph.mode === 'shape'
+      && !!dec
+      && (this._unknownPresenceDecorators.has(dec) || !!dec.dataSource?.isPresenceUnknownInShapeLoad);
+  }
+
   _schemaErrors: Array<SchemaError> = [];
   get resolverSchemaErrors() {
+    const valueUnknownByDef = this.isValueUnknownByUncertainDefInShapeLoad();
+    const typeUnknownByPresence = this.isDecoratorPresenceUnknown(this.getDec('type'));
     return [
-      ...this.valueResolver?.schemaErrors || [],
-      ...(this._typeSpecPlan?.deferred ?? []).flatMap((d) => d.resolver.schemaErrors),
+      ...(valueUnknownByDef ? [] : this.valueResolver?.schemaErrors || []),
+      ...(typeUnknownByPresence ? [] : (this._typeSpecPlan?.deferred ?? []).flatMap((d) => d.resolver.schemaErrors)),
     ];
   }
   get decoratorSchemaErrors() {
-    return _.values(this.allDecorators).flatMap((d) => d.schemaErrors);
+    return _.values(this.allDecorators)
+      .filter((d) => !this.isDecoratorPresenceUnknown(d))
+      .flatMap((d) => d.schemaErrors);
   }
 
   private isProcessed = false;
@@ -323,13 +368,14 @@ export class ConfigItem {
           this.envGraph.registeredResolverFunctions,
         );
         const malformedFnCall = getMalformedFunctionCallError(def.itemDef.parsedValue);
-        if (malformedFnCall) this._schemaErrors.push(malformedFnCall);
+        if (malformedFnCall && !this.isDefPresenceUnknown(def)) this._schemaErrors.push(malformedFnCall);
       }
       await def.itemDef.resolver?.process(this);
     }
 
     // process decorators and decorator value resolvers
     for (const def of this.defs) {
+      const defPresenceUnknown = this.isDefPresenceUnknown(def);
       def.itemDef.decorators = def.itemDef.parsedDecorators?.map(
         (d) => new ItemDecoratorInstance(this, def.source!, d),
       );
@@ -337,6 +383,7 @@ export class ConfigItem {
       const decKeysInThisDef = new Set<string>();
       const allDecsInThisDef = def.itemDef.decorators?.map((d) => d.name);
       for (const dec of def.itemDef.decorators || []) {
+        if (defPresenceUnknown) this._unknownPresenceDecorators.add(dec);
         await dec.process();
         this.allDecorators?.push(dec);
         // roll up active decorators
@@ -368,7 +415,12 @@ export class ConfigItem {
     // A dual-form decorator (function OR value, e.g. @proxy) is mutually exclusive
     // per item: you can't both route with @proxy(...) and set @proxy=passthrough.
     for (const [name, valueDec] of Object.entries(this.effectiveDecorators)) {
-      if (valueDec.isFunctionOrValue && this.effectiveDecoratorFns[name]?.length) {
+      const fnDecs = this.effectiveDecoratorFns[name];
+      if (
+        valueDec.isFunctionOrValue
+        && fnDecs?.length
+        && (this.envGraph.mode !== 'shape' || (!this.isDecoratorPresenceUnknown(valueDec) && fnDecs.some((d) => !this.isDecoratorPresenceUnknown(d))))
+      ) {
         valueDec._errors.push(new SchemaError(
           `@${name} cannot be used as both a value (@${name}=...) and a function (@${name}(...)) on the same item`,
         ));
@@ -377,16 +429,17 @@ export class ConfigItem {
 
     // resolve @tag(...) eagerly - see the `tags` getter comment for why
     for (const tagDec of this.getDecFns('tag')) {
+      const tagUncertain = this.isDecoratorPresenceUnknown(tagDec);
       const decVal = await tagDec.resolve();
       const tags: Array<string> = decVal?.arr && _.isArray(decVal.arr) ? decVal.arr.map((t: any) => String(t)) : [];
       if (!tags.length) {
-        this._schemaErrors.push(new SchemaError('@tag requires at least one tag name, e.g. @tag(billing)'));
+        if (!tagUncertain) this._schemaErrors.push(new SchemaError('@tag requires at least one tag name, e.g. @tag(billing)'));
         continue;
       }
       for (const tag of tags) {
         // enforce selector-safe tag names, so every tag stays reachable via a `#tagname` filter
         if (!TAG_NAME_REGEX.test(tag)) {
-          this._schemaErrors.push(new SchemaError(`@tag - invalid tag name "${tag}"`, { tip: TAG_NAME_RULES }));
+          if (!tagUncertain) this._schemaErrors.push(new SchemaError(`@tag - invalid tag name "${tag}"`, { tip: TAG_NAME_RULES }));
         } else if (!this._tags.includes(tag)) {
           this._tags.push(tag); // duplicates (e.g. across multiple @tag calls) collapse silently
         }
@@ -394,8 +447,12 @@ export class ConfigItem {
     }
 
     const typeDec = this.getDec('type');
+    const typeDecUncertain = this.isDecoratorPresenceUnknown(typeDec);
     const typeDecParsedValue = typeDec?.parsedDecorator.value;
     if (typeDecParsedValue) {
+      // shape mode: the winning @type comes from a source a normal load might skip, so coercion/validation
+      // results depend on whether that source is loaded (still build provisional dataType for typegen)
+      if (typeDecUncertain) this._validityUnknownInShapeLoad = true;
       try {
         this._typeSpecPlan = buildTypeSpecPlan({
           registry: this.envGraph.dataTypesRegistry,
@@ -413,7 +470,9 @@ export class ConfigItem {
         // used for type generation and any pre-resolution introspection
         this.dataType = this._typeSpecPlan.build();
       } catch (err) {
-        this._schemaErrors.push(err instanceof SchemaError ? err : new SchemaError(err as Error));
+        if (!typeDecUncertain) {
+          this._schemaErrors.push(err instanceof SchemaError ? err : new SchemaError(err as Error));
+        }
       }
     } else {
       // if no type is set explicitly, we can try to use inferred type from the resolver
@@ -421,6 +480,12 @@ export class ConfigItem {
       // resolver knowing the type ahead of time
       // (maybe we only want to do this if the value is set in a schema file? or if all inferred types match?)
       this.dataType = this.inferDataTypeFromResolver() ?? this.envGraph.dataTypesRegistry.string();
+    }
+
+    // shape mode: if every definition of this item is from an uncertain source, its value is unknown even if
+    // later steps bail early before resolve()
+    if (this.isPresenceUnknownEverywhereInShapeLoad) {
+      this._valueUnknownInShapeLoad = true;
     }
   }
 
@@ -461,10 +526,12 @@ export class ConfigItem {
   }
 
   get dependencyKeys() {
+    const valueUnknownByDef = this.isValueUnknownByUncertainDefInShapeLoad();
+    const typeUnknownByPresence = this.isDecoratorPresenceUnknown(this.getDec('type'));
     return _.uniq([
-      ...this.valueResolver?.deps || [],
+      ...(valueUnknownByDef ? [] : this.valueResolver?.deps || []),
       // dynamic @type parts (e.g. minLength=if(eq($APP_MODE, ...), 1, 0)) may reference other items
-      ...(this._typeSpecPlan?.deferred ?? []).flatMap((d) => d.resolver.deps),
+      ...(typeUnknownByPresence ? [] : (this._typeSpecPlan?.deferred ?? []).flatMap((d) => d.resolver.deps)),
       ...this.metadataDependencyKeys,
     ]);
   }
@@ -477,13 +544,13 @@ export class ConfigItem {
    */
   get metadataDependencyKeys() {
     return _.uniq([
-      ..._.values(this.effectiveDecorators).flatMap(
-        (dec) => dec.decValueResolver?.deps || [],
-      ),
+      ..._.values(this.effectiveDecorators)
+        .filter((dec) => !this.isDecoratorPresenceUnknown(dec))
+        .flatMap((dec) => dec.decValueResolver?.deps || []),
       ..._.values(this.effectiveDecoratorFns).flatMap(
-        (decArr) => decArr.flatMap(
-          (d) => d.decValueResolver?.deps || [],
-        ),
+        (decArr) => decArr
+          .filter((d) => !this.isDecoratorPresenceUnknown(d))
+          .flatMap((d) => d.decValueResolver?.deps || []),
       ),
     ]);
   }
@@ -512,14 +579,33 @@ export class ConfigItem {
    * because that will affect type generation (only _always_ required items are never undefined)
    * */
   _isRequiredDynamic: boolean = false;
+  private _isRequiredUnknown = false;
+  /** shape mode: requiredness depends on something we could not evaluate, so report not required and unknown */
+  private setRequiredUnknown() {
+    this._isRequired = false;
+    this._isRequiredUnknown = true;
+    this._isRequiredDynamic = true;
+  }
 
   private async processRequired() {
+    this._isRequiredUnknown = false;
+    // shape mode: whether the item exists at all depends on a condition we could not evaluate
+    if (this.isPresenceUnknownEverywhereInShapeLoad) {
+      this.setRequiredUnknown();
+      return;
+    }
     try {
       // Pass 1: explicit per-item @required / @optional decorators take highest priority
       for (const def of this.defs) {
         const requiredDecs = def.itemDef.decorators?.filter((d) => d.name === 'required' || d.name === 'optional') || [];
         const requiredDec = requiredDecs[0];
         if (!requiredDec) continue;
+
+        // shape mode: a normal load might not include this definition, so we can't tell if it decides
+        if (this.isDefPresenceUnknown(def)) {
+          this.setRequiredUnknown();
+          return;
+        }
 
         const usingOptional = requiredDec.name === 'optional';
 
@@ -536,6 +622,11 @@ export class ConfigItem {
           this._isRequired = false;
           return;
         }
+        // shape mode: built from a skipped resolver, so unknown. Optional is the side that reports no false errors
+        if (this.resolverUnknownInShapeLoad(requiredDec.decValueResolver)) {
+          this.setRequiredUnknown();
+          return;
+        }
         if (![true, false, undefined].includes(requiredDecoratorVal)) {
           throw new SchemaError('@required/@optional must resolve to a boolean or undefined');
         }
@@ -549,6 +640,11 @@ export class ConfigItem {
       for (const def of this.defs) {
         const defaultRequiredDec = def.source?.getRootDec('defaultRequired');
         if (!defaultRequiredDec) continue;
+
+        if (this.isDefPresenceUnknown(def)) {
+          this.setRequiredUnknown();
+          return;
+        }
 
         const defaultRequiredVal = await defaultRequiredDec.resolve();
         // @defaultRequired = true/false
@@ -579,6 +675,11 @@ export class ConfigItem {
   }
   get isRequired() { return this._isRequired; }
   get isRequiredDynamic() { return this._isRequiredDynamic; }
+  /**
+   * Shape mode: `@required`/`@optional` depends on a skipped resolver, so whether the item is required is
+   * unknown. `isRequired` is then false. Always false in default mode.
+   */
+  get isRequiredUnknownInShapeLoad() { return this._isRequiredUnknown; }
 
 
   _isSensitive: boolean = true;
@@ -589,6 +690,56 @@ export class ConfigItem {
   _sensitiveSource?: 'explicit' | 'data-type' | 'resolver' | 'default-decorator' | 'prefix' | 'proxy';
   get isSensitive(): boolean {
     return this._isSensitive;
+  }
+  private _isSensitiveUnknown = false;
+  /**
+   * Shape mode: `@sensitive`/`@public` depends on a skipped resolver, so whether the item is sensitive is
+   * unknown. `isSensitive` is then true. Always false in default mode.
+   */
+  get isSensitiveUnknownInShapeLoad() { return this._isSensitiveUnknown; }
+  /** sensitive because the schema says so, not as a fail-closed guess about an unknown sensitivity */
+  get isKnownSensitive() { return this._isSensitive && (!this._isSensitiveUnknown || this._probingAsSensitive); }
+  /** @internal shape mode: set while the sensitive-only checks run to see what they would say if it were */
+  private _probingAsSensitive = false;
+  /**
+   * @internal shape mode: whether the item is valid depends on a skipped resolver (a requiredness or
+   * sensitivity that is unknown, and a value that would fail if it turned out to apply). The value is then
+   * reported as unknown rather than as valid.
+   */
+  private _validityUnknownInShapeLoad = false;
+  /**
+   * Shape mode, unknown sensitivity: run sensitive-only checks as if the item were sensitive, undo whatever
+   * they reported, and say whether one of them was a real error.
+   */
+  private wouldFailIfSensitive(runChecks: () => void): boolean {
+    const schemaErrorCount = this._schemaErrors.length;
+    const validationErrorsBefore = this.validationErrors;
+    const implausibleBefore = this._sensitiveIsImplausible;
+    this._probingAsSensitive = true;
+    try {
+      runChecks();
+    } finally {
+      this._probingAsSensitive = false;
+    }
+    const added = [
+      ...this._schemaErrors.slice(schemaErrorCount),
+      ...(this.validationErrors ?? []).filter((e) => !validationErrorsBefore?.includes(e)),
+    ];
+    this._schemaErrors.length = schemaErrorCount;
+    this.validationErrors = validationErrorsBefore;
+    this._sensitiveIsImplausible = implausibleBefore;
+    return added.some((e) => !e.isWarning);
+  }
+  /** shape mode: whether a resolver's last result depends on a skipped one. Always false in default mode */
+  private resolverUnknownInShapeLoad(resolver?: Resolver) {
+    return this.envGraph.mode === 'shape' && !!resolver?.resultUnknownInShapeLoad;
+  }
+  /** shape mode: `@sensitive`/`@public` depends on a skipped resolver, so take the safe side (sensitive) */
+  private setSensitivityUnknown() {
+    this._isSensitive = true;
+    this._isSensitiveUnknown = true;
+    this._sensitiveExplicitlySet = true;
+    this._sensitiveSource = 'explicit';
   }
 
   /** how this item's sensitivity was determined — used by `varlock explain` */
@@ -649,7 +800,8 @@ export class ConfigItem {
    * build - a silent runtime behavior change, which belongs in a breaking release.
    */
   private checkSensitiveIsPlausible() {
-    if (!this._isSensitive || this.isBuiltin) return;
+    // an unknown sensitivity is true only to be safe, so nothing is reported about it
+    if (!this.isKnownSensitive || this.isBuiltin) return;
     // a specific message here replaces the generic length rules rather than stacking on top
     const flag = (explicit: SchemaError, implicit: SchemaError) => {
       this._sensitiveIsImplausible = true;
@@ -703,12 +855,23 @@ export class ConfigItem {
     // Resolve the normal sensitivity signals first (so @sensitive/@public schema
     // validation still runs), then force sensitivity for @proxy-managed items below.
     await this.resolveSensitiveSource();
+    const hasProxy = this.getDecFns('proxy').length > 0;
+    // shape mode: when every @proxy comes from a definition a normal load might not include, it might not
+    // apply, so sensitivity is unknown (and sensitive, the safe side) rather than forced
+    const proxyIsUnknown = hasProxy && this.envGraph.mode === 'shape' && !this.defs.some((def) => (
+      !this.isDefPresenceUnknown(def)
+      && def.itemDef.decorators?.some((d) => d.name === 'proxy' && d.isFunctionCall)
+    ));
+    if (proxyIsUnknown && !this._isSensitive) this.setSensitivityUnknown();
     this.checkSensitiveIsPlausible();
+    if (this._isSensitiveUnknown && this.wouldFailIfSensitive(() => this.checkSensitiveIsPlausible())) {
+      this._validityUnknownInShapeLoad = true;
+    }
 
     // @proxy-managed items are always sensitive: the proxied child only ever sees a
     // placeholder while the real value is injected at the wire, so force sensitivity
     // regardless of any @public / @sensitive=false signal.
-    if (this.getDecFns('proxy').length > 0) {
+    if (hasProxy && !proxyIsUnknown) {
       // If the author explicitly made it public, warn that @proxy wins — otherwise
       // the override is silent and surprising.
       if (this._sensitiveExplicitlySet && !this._isSensitive) {
@@ -718,18 +881,33 @@ export class ConfigItem {
         ));
       }
       this._isSensitive = true;
+      this._isSensitiveUnknown = false;
       this._sensitiveSource = 'proxy';
     }
   }
 
   private async resolveSensitiveSource() {
     const sensitiveFromDataType = this.dataType?.isSensitive;
+    this._isSensitiveUnknown = false;
+
+    // shape mode: whether the item exists at all depends on a condition we could not evaluate
+    if (this.isPresenceUnknownEverywhereInShapeLoad) {
+      this.setSensitivityUnknown();
+      return;
+    }
 
     // Pass 1: explicit per-item @sensitive / @public decorators take highest priority
     for (const def of this.defs) {
       const sensitiveDecs = def.itemDef.decorators?.filter((d) => d.name === 'sensitive' || d.name === 'public') || [];
       const sensitiveDec = sensitiveDecs[0];
       if (!sensitiveDec) continue;
+
+      // shape mode: a normal load might not include this definition, so we can't tell if it decides.
+      // Its options and plausibility are not checked either, they may never apply
+      if (this.isDefPresenceUnknown(def)) {
+        this.setSensitivityUnknown();
+        return;
+      }
 
       const usingPublic = sensitiveDec.name === 'public';
 
@@ -743,6 +921,12 @@ export class ConfigItem {
         }
         const resolved = await sensitiveDec.resolve() as Record<string, any> | undefined;
         if (sensitiveDec.schemaErrors.some((e) => !e.isWarning)) return;
+        // shape mode: an `enabled` built from a skipped resolver is unknown. The other options still apply
+        if (this.resolverUnknownInShapeLoad(sensitiveDec.decValueResolver?.objArgs?.enabled)) {
+          this.applySensitiveOptions({ ...resolved, enabled: true });
+          this.setSensitivityUnknown();
+          return;
+        }
         this._isSensitive = this.applySensitiveOptions(resolved ?? {});
         this._sensitiveExplicitlySet = true;
         this._sensitiveSource = 'explicit';
@@ -756,6 +940,11 @@ export class ConfigItem {
 
       const sensitiveDecValue = await sensitiveDec.resolve();
       if (sensitiveDec.schemaErrors.some((e) => !e.isWarning)) return;
+      // shape mode: built from a skipped resolver, so unknown
+      if (this.resolverUnknownInShapeLoad(sensitiveDec.decValueResolver)) {
+        this.setSensitivityUnknown();
+        return;
+      }
       if (![true, false, undefined].includes(sensitiveDecValue)) {
         this._schemaErrors.push(new SchemaError('@sensitive/@public must resolve to a boolean or undefined'));
         return;
@@ -773,6 +962,10 @@ export class ConfigItem {
       for (const def of this.defs) {
         const defaultSensitiveDec = def.source?.getRootDec('defaultSensitive');
         if (!defaultSensitiveDec) continue;
+        if (this.isDefPresenceUnknown(def)) {
+          this.setSensitivityUnknown();
+          return;
+        }
         // items can be early-resolved (e.g. as a dependency of @disable) before their source
         // has processed its root decorators, so make sure this one is processed (no-op if it already was)
         await defaultSensitiveDec.process();
@@ -866,6 +1059,54 @@ export class ConfigItem {
       if (dynamicDec) return dynamicDec;
     }
     return undefined;
+  }
+
+  /**
+   * @internal In shape mode: whether this item's value comes from a resolver that was skipped (or from an
+   * item whose value does), so an empty value means "unknown" rather than "unset". Only the value is
+   * considered, not decorators, so an empty item with a skipped `@sensitive` still fails a required check.
+   */
+  get isValueUnknownInShapeLoad(): boolean {
+    return this._valueUnknownInShapeLoad;
+  }
+  /** set once the value resolver has run, so dependents don't re-walk the resolver tree on every read */
+  private _valueUnknownInShapeLoad = false;
+  /**
+   * @internal shape mode: sources with a `@setValuesBulk` whose data (or whether it applies at all) could not
+   * be read. Each might set or overwrite this item in its own source, whatever it held before.
+   */
+  _unknownBulkSourcesInShapeLoad = new Set<EnvGraphDataSource>();
+
+  /**
+   * shape mode: whether the winning value definition itself comes from a source a normal load might skip
+   * (so its resolver deps and schema errors may not exist in a normal load).
+   */
+  private isValueUnknownByUncertainDefInShapeLoad(): boolean {
+    if (this.envGraph.mode !== 'shape' || this.isOverridden) return false;
+    if (this.isPresenceUnknownEverywhereInShapeLoad) return true;
+    const winner = this.activeValueDef;
+    return !!(winner && this.isDefPresenceUnknown(winner));
+  }
+
+  /**
+   * @internal shape mode: whether a normal load might give this item a different value than the one the shape load
+   * reads, because of a definition that might not be included, or a bulk that might overwrite it.
+   * An override from process.env wins over every file, so it is always known.
+   */
+  isValueUnknownByPresenceInShapeLoad(): boolean {
+    if (this.isValueUnknownByUncertainDefInShapeLoad()) return true;
+    if (this.envGraph.mode !== 'shape' || this.isOverridden) return false;
+    if (!this._unknownBulkSourcesInShapeLoad.size) return false;
+    // an unknown bulk overwrites whatever is in its source, so it only matters if it is at least as high
+    // in precedence as the winning definition. A known definition strictly above it still wins.
+    const winner = this.activeValueDef;
+    const winnerPrecedence = winner?.precedence ?? Infinity;
+    const bulkPrecedence = this.envGraph.sortedDefinitionSources.findIndex(({ source, filterNode }) => (
+      this._unknownBulkSourcesInShapeLoad.has(source)
+      && !source.disabled
+      && (!filterNode || filterNode.isKeyImported(this.key))
+    ));
+    return bulkPrecedence !== -1 && bulkPrecedence <= winnerPrecedence;
   }
 
   /**
@@ -1096,6 +1337,7 @@ export class ConfigItem {
       this.resolvedRawValue = undefined;
       this.resolvedValue = undefined;
       this._resolvedDataType = undefined;
+      this._valueUnknownInShapeLoad = false;
     }
     if (this.isResolved) {
       // previously we would throw an error, now we resolve the envFlag early, so we can just return
@@ -1126,13 +1368,16 @@ export class ConfigItem {
       return;
     }
 
+    let errorFromUnknownInput = false;
     if (!this.valueResolver) {
       this.isResolved = true;
       this.resolvedRawValue = undefined;
     } else {
+      if (this.envGraph.mode === 'shape') this.valueResolver.resetUnknownInShapeLoad();
       try {
         this.resolvedRawValue = await this.valueResolver.resolve();
       } catch (err) {
+        errorFromUnknownInput = !!err && typeof err === 'object' && errorsFromUnknownInput.has(err);
         if (err instanceof ResolutionError) {
           this.resolutionError = err;
         } else {
@@ -1140,17 +1385,52 @@ export class ConfigItem {
           this.resolutionError.cause = err;
         }
       }
+      if (this.envGraph.mode === 'shape') this._valueUnknownInShapeLoad = this.valueResolver.resultUnknownInShapeLoad;
     }
+
+    // shape mode: a resolver that failed on a partial value (e.g. `domainFromUrl()` of a half-built url)
+    // did not really fail, the value is just unknown. Errors from fully known parts of the value are kept
+    if (this.resolutionError && errorFromUnknownInput) this.resolutionError = undefined;
+    // shape mode: an item is invalid whenever one of its dependencies is, read or not, and an unknown
+    // dependency may turn out invalid (an empty result on a required item, a value its type rejects). So the
+    // item is unknown too, whatever its own resolver said
+    const hasUnknownDependency = this.envGraph.mode === 'shape'
+      && this.dependencyKeys.some((key) => this.envGraph.configSchema[key]?.isValueUnknownInShapeLoad);
+    if (hasUnknownDependency) this.resolutionError = undefined;
 
     if (this.resolvedRawValue instanceof RegExp) {
       this.resolutionError = new ResolutionError('Regex values are meant to be used within function args (e.g., remap()), not as a final resolved value');
     }
+
+    // shape mode: the winning definition (or a bulk overwriting it) might not be what a normal load uses, so
+    // an error from the one we read says nothing about the value
+    const isValueUnknownByPresence = this.isValueUnknownByPresenceInShapeLoad();
+    if (isValueUnknownByPresence) this.resolutionError = undefined;
 
     // bail if we have an resolution error
     if (this.resolutionError) return;
 
     this.isResolved = true;
 
+    const isEmpty = this.resolvedRawValue === undefined || this.resolvedRawValue === '';
+    if (isValueUnknownByPresence) this._valueUnknownInShapeLoad = true;
+    // shape mode: a source that was not read (a named pipe, see FileBasedDataSource) could set or override
+    // any item, so no value is known
+    if (this.envGraph._hasUnreadSourceInShapeLoad) this._valueUnknownInShapeLoad = true;
+    // required or not is unknown, and it matters because there is no value
+    const requiredCheckUnknown = this._isRequiredUnknown && isEmpty;
+    if (hasUnknownDependency || requiredCheckUnknown || this._validityUnknownInShapeLoad) {
+      this._valueUnknownInShapeLoad = true;
+    }
+
+    // shape mode: a value built from a skipped resolver is unknown. Any value we computed is partial
+    // (e.g. `concat("https://", $UNKNOWN)`), so don't coerce or validate it and leave it unset
+    if (this.isValueUnknownInShapeLoad) {
+      this.resolvedRawValue = undefined;
+      this.resolvedValue = undefined;
+      this.isValidated = true;
+      return;
+    }
 
     // first deal with empty values and checking required
     if (this.resolvedRawValue === undefined || this.resolvedRawValue === '') {
@@ -1247,6 +1527,11 @@ export class ConfigItem {
       }
       this.isValidated = true;
 
+      // shape mode, unknown sensitivity: the checks below run as if the item were sensitive. If one of them
+      // is a real error the value is reported as unknown; whatever they said is dropped either way
+      const errorsBeforeSensitiveChecks = this.validationErrors;
+      this._probingAsSensitive = this._isSensitiveUnknown;
+
       // Redaction can only protect what it can match: a string, long enough not to
       // collide with ordinary text. What follows reports where that does not hold.
       const addError = (err: ValidationError) => {
@@ -1257,7 +1542,7 @@ export class ConfigItem {
       // a composite hides unredactable leaves from the scalar type rules in
       // checkSensitiveIsPlausible - `@type=array(number)` is a composite type whose
       // elements are all numbers, and only string leaves are ever registered
-      const compositeIsUnredactable = this.isSensitive
+      const compositeIsUnredactable = this.isKnownSensitive
         && isCompositeCoercedType(this.dataType?.coercedType)
         && unredactable.length > 0;
       if (compositeIsUnredactable) {
@@ -1273,7 +1558,7 @@ export class ConfigItem {
 
       // skipped when something more specific was already said about this item, or when a
       // real error means it is broken anyway
-      const lengthRulesApply = this.isSensitive
+      const lengthRulesApply = this.isKnownSensitive
         && !compositeIsUnredactable
         && !this._sensitiveIsImplausible
         && !this._schemaErrors.some((e) => !e.isWarning);
@@ -1303,7 +1588,19 @@ export class ConfigItem {
           },
         ));
       }
+
+      if (this._probingAsSensitive) {
+        this._probingAsSensitive = false;
+        const added = (this.validationErrors ?? []).filter((e) => !errorsBeforeSensitiveChecks?.includes(e));
+        this.validationErrors = errorsBeforeSensitiveChecks;
+        if (added.some((e) => !e.isWarning) && !this.validationErrors?.some((e) => !e.isWarning)) {
+          this._valueUnknownInShapeLoad = true;
+          this.resolvedRawValue = undefined;
+          this.resolvedValue = undefined;
+        }
+      }
     } catch (err) {
+      this._probingAsSensitive = false;
       if (_.isArray(err)) {
         // could do more checking...
         this.validationErrors = err as Array<ValidationError>;
