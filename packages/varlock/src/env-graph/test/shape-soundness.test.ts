@@ -10,6 +10,9 @@ import { loadGraph } from './type-generation/helpers';
 //   on it invalid, which no static answer can match, so the generated commands never fail.
 // - an item that is invalid for certain may be missing further errors that depend on something skipped, but
 //   every error a shape load reports has to be one the normal load reports too.
+//
+// A file imported under a condition that cannot be evaluated is kept in a shape load, so it may hold items a
+// normal load never creates. Those have to be unknown in every way and report no error.
 
 /** small seeded generator (mulberry32), so a failure can be replayed from its seed */
 /* eslint-disable no-bitwise -- the generator is bit arithmetic */
@@ -52,16 +55,29 @@ function genExpr(r: Rng, depth: number): string {
 }
 
 function genFiles(r: Rng): Record<string, string> {
-  const header = '# @defaultRequired=false @defaultSensitive=false\n# ---\n';
   const files: Record<string, string> = {};
   const names = ['.env.schema'];
   if (r.chance(0.4)) names.push('.env');
   if (r.chance(0.3)) names.push('.env.local');
+  // imported only when an exec() says so, which a shape load cannot tell (it might be on or off)
+  if (r.chance(0.3)) names.push('.env.cond');
   for (const name of names) {
+    const isSchemaLike = name === '.env.schema' || name === '.env.cond';
+    const header: Array<string> = [];
+    if (name === '.env.schema') {
+      if (names.includes('.env.cond')) {
+        header.push(`# @import(./.env.cond, enabled=eq(exec("${r.pick(COMMANDS)}"), "a"))`);
+      }
+      // may overwrite a value the file already has, not only fill an empty one
+      if (r.chance(0.3)) {
+        header.push(`# @setValuesBulk(exec("echo ${r.pick(KEYS)}=${r.pick(['a', 'b', 'true', '1'])}"))`);
+      }
+    }
+    header.push('# @defaultRequired=false @defaultSensitive=false', '# ---');
     const lines: Array<string> = [];
     for (const key of KEYS) {
-      if (!r.chance(name === '.env.schema' ? 0.75 : 0.35)) continue;
-      if (name === '.env.schema' && r.chance(0.6)) {
+      if (!r.chance(isSchemaLike ? 0.75 : 0.35)) continue;
+      if (isSchemaLike && r.chance(0.6)) {
         const cond = () => (r.chance(0.5) ? `exec("${r.pick(COMMANDS)}")` : `$${r.pick(KEYS)}`);
         const decorators: Array<string> = [];
         if (r.chance(0.5)) decorators.push(`@required=eq(${cond()}, ${r.pick(['a', 'b', '""', 'true'])})`);
@@ -73,7 +89,7 @@ function genFiles(r: Rng): Record<string, string> {
       }
       lines.push(r.chance(0.1) ? `${key}=` : `${key}=${genExpr(r, 2)}`);
     }
-    files[name] = `${header}${lines.join('\n')}\n`;
+    files[name] = `${header.join('\n')}\n${lines.join('\n')}\n`;
   }
   return files;
 }
@@ -106,14 +122,35 @@ describe('shape mode says unknown, or the same as a normal load', () => {
       const normal = await summarize(files, 'default');
       const shape = await summarize(files, 'shape');
       const where = `seed ${seed}, schema ${i}:\n${Object.entries(files).map(([name, text]) => `[${name}]\n${text}`).join('')}`;
-      expect(Object.keys(shape).sort(), where).toEqual(Object.keys(normal).sort());
+      if (!files['.env.cond']) expect(Object.keys(shape).sort(), where).toEqual(Object.keys(normal).sort());
+      for (const [key, s] of Object.entries(shape)) {
+        if (key in normal) continue;
+        // only in the conditionally imported file, which a normal load may skip: nothing about it is known
+        expect(files['.env.cond'], `${key} is only in a shape load, ${where}`).toBeDefined();
+        expect(s.valueUnknown, `${key} value, ${where}`).toBe(true);
+        expect(s.requiredUnknown, `${key} required, ${where}`).toBe(true);
+        expect(s.sensitiveUnknown, `${key} sensitive, ${where}`).toBe(true);
+        expect(s.errors, `${key} errors, ${where}`).toEqual([]);
+      }
       for (const [key, n] of Object.entries(normal)) {
         const s = shape[key];
+        expect(s, `${key} is missing from the shape load, ${where}`).toBeDefined();
         if (!s.valueUnknown) {
           known++;
           expect(s.value, `${key} value, ${where}`).toEqual(n.value);
           if (s.errors.length && n.errors.length) {
-            expect(n.errors, `${key} errors, ${where}`).toEqual(expect.arrayContaining(s.errors));
+            if (files['.env.cond']) {
+              // When an uncertain import changes the dependency graph (e.g. closing a cycle or introducing a ref),
+              // both modes agree the item is invalid even if the named cycle/dependency message differs.
+              // Every non-dependency error (coercion, validation, required, sensitive) must still match verbatim.
+              const isDepGraphErr = (m: string) => /^(?:Dependency |Item cannot have dependency on itself|ref\(\): invalid dependency:)/.test(m);
+              const nonDepShapeErrs = s.errors.filter((m) => !isDepGraphErr(m));
+              if (nonDepShapeErrs.length) {
+                expect(n.errors, `${key} non-dep errors, ${where}`).toEqual(expect.arrayContaining(nonDepShapeErrs));
+              }
+            } else {
+              expect(n.errors, `${key} errors, ${where}`).toEqual(expect.arrayContaining(s.errors));
+            }
           } else {
             expect(s.errors, `${key} errors, ${where}`).toEqual(n.errors);
           }

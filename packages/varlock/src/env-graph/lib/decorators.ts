@@ -901,13 +901,14 @@ export const builtInRootDecorators: Array<RootDecoratorDef<any>> = [
       };
 
       // shape mode: when the data (or whether it applies at all) comes from a skipped resolver, we cannot know
-      // which items it sets. Every item it could set is marked, so an empty one reads as unknown, not unset.
-      // Items that only `createMissing` would add are not in the graph
+      // which items it sets. Every item it could set records this source, since it may overwrite a value already
+      // in it (see ConfigItem.isValueUnknownByPresenceInShapeLoad). Items that only `createMissing` would add
+      // are not in the graph
       const skipAsUnknownInShapeLoad = () => {
         graph.shapeSkipped.push({ kind: 'rootDecoratorExecute', name: 'setValuesBulk' });
         for (const key of Object.keys(graph.configSchema)) {
           if (keyFilter && !keyMatchesFilter(key, keyFilter)) continue;
-          graph.configSchema[key]._maybeSetByUnknownBulkInShapeLoad = true;
+          graph.configSchema[key]._unknownBulkSourcesInShapeLoad.add(dataSource);
         }
       };
 

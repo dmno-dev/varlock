@@ -1020,8 +1020,10 @@ export class EnvGraph {
 
         // shape mode: a dependency whose value is unknown may turn out invalid in a normal load. Once one comes
         // first, a later dependency that is certainly invalid no longer decides the outcome (a normal load would
-        // name whichever is first), and the item resolves to unknown instead (see ConfigItem.resolve)
-        let unknownDependencyFirst = false;
+        // name whichever is first), and the item resolves to unknown instead (see ConfigItem.resolve).
+        // The same holds when this item's own value might be replaced by an unshadowed unknown @setValuesBulk
+        // or comes from an uncertain source: a failing value dependency may not even apply in a normal load.
+        let unknownDependencyFirst = item.isValueUnknownByPresenceInShapeLoad();
         for (const depKey of adjList[itemKey] || []) {
           const depItem = this.configSchema[depKey];
           // if a dependency is invalid, we mark the item as invalid too

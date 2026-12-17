@@ -555,14 +555,16 @@ describe('EnvGraph shape mode', () => {
         # @required
         OTHER=
         API_URL=https://example.com
+        PUBLIC_URL=https://public.example.com
       `;
       const { g } = await load(schema, 'shape', { resolve: true });
       expect(g.configSchema.API_KEY.isValueUnknownInShapeLoad).toBe(true);
       expect(g.configSchema.API_KEY.errors).toEqual([]);
-      // not matched by pick, so the bulk data cannot fill it
+      // matched by pick=[API_*]: @setValuesBulk can overwrite non-empty values on its own source too
+      expect(g.configSchema.API_URL.isValueUnknownInShapeLoad).toBe(true);
+      // not matched by pick, so the bulk data cannot fill or overwrite them
       expect(g.configSchema.OTHER.errors.map((e) => e.message)).toEqual(['Value is required but is currently empty']);
-      // an item that already has a value keeps it
-      expect(g.configSchema.API_URL.resolvedValue).toBe('https://example.com');
+      expect(g.configSchema.PUBLIC_URL.resolvedValue).toBe('https://public.example.com');
       expect(g.shapeSkipped).toContainEqual({ kind: 'rootDecoratorExecute', name: 'setValuesBulk' });
     });
 
@@ -576,6 +578,108 @@ describe('EnvGraph shape mode', () => {
       const { g } = await load(schema, 'shape', { resolve: true });
       expect(g.configSchema.API_KEY.isValueUnknownInShapeLoad).toBe(true);
       expect(g.configSchema.API_KEY.errors.filter((e) => !e.isWarning)).toEqual([]);
+    });
+  });
+
+  // a normal load either has these files and bulk data or does not, and a shape load cannot tell which
+  describe('definitions a normal load might not include', () => {
+    const base = outdent`
+      # @defaultRequired=false @defaultSensitive=false
+      # ---
+      # @type=string(maxLength=5)
+      PORT=3000
+    `;
+    // the later @import has the higher precedence, and an importer beats what it imports
+    const withImport = (importLine: string, imported: string) => ({
+      '.env.schema': `# @import(./.env.base)\n${importLine}\n# ---\nROOT=1\n`,
+      '.env.base': base,
+      '.env.imported': imported,
+    });
+    const loadFiles = async (files: Record<string, string>, mode: 'default' | 'shape') => {
+      const g = await loadGraph({ files, mode });
+      expect(g.mode).toBe(mode);
+      await g.resolveEnvValues();
+      return g;
+    };
+    // what a shape load reports for an item, with `unknown` where it says it cannot tell
+    const report = (g: EnvGraph, key: string) => {
+      const item = g.configSchema[key];
+      return {
+        value: item.isValueUnknownInShapeLoad ? 'unknown' : String(item.resolvedValue),
+        required: item.isRequiredUnknownInShapeLoad ? 'unknown' : item.isRequired,
+        sensitive: item.isSensitiveUnknownInShapeLoad ? 'unknown' : item.isSensitive,
+        errors: item.errors.filter((e) => !e.isWarning).map((e) => e.message),
+      };
+    };
+    const unknownPort = {
+      value: 'unknown', required: 'unknown', sensitive: 'unknown', errors: [],
+    };
+    // overrides the value and sets requiredness and sensitivity, with a value that would fail if it applied
+    const overridingPort = outdent`
+      # ---
+      # @required @sensitive
+      PORT=not-a-port
+    `;
+
+    test('a conditional @import that might override an item leaves it unknown, with no false error', async () => {
+      const files = withImport('# @import(./.env.imported, enabled=eq(exec("echo dev"), "prod"))', overridingPort);
+      const normal = report(await loadFiles(files, 'default'), 'PORT'); // control: not imported
+      expect(normal).toEqual({
+        value: '3000', required: false, sensitive: false, errors: [],
+      });
+      expect(report(await loadFiles(files, 'shape'), 'PORT')).toEqual(unknownPort);
+    });
+
+    test('a higher-precedence file that always sets the value keeps it known', async () => {
+      const files = {
+        ...withImport('# @import(./.env.imported, enabled=eq(exec("echo dev"), "prod"))', overridingPort),
+        '.env.local': 'PORT=4000',
+      };
+      const normal = report(await loadFiles(files, 'default'), 'PORT');
+      expect(normal.value).toBe('4000');
+      // requiredness and sensitivity still come from the conditional file
+      expect(report(await loadFiles(files, 'shape'), 'PORT')).toEqual({ ...unknownPort, value: '4000' });
+    });
+
+    test('an imported file with an @disable that cannot be evaluated leaves its items unknown', async () => {
+      const files = withImport('# @import(./.env.imported)', `# @disable=eq(exec("echo dev"), "dev")\n${overridingPort}`);
+      const normal = report(await loadFiles(files, 'default'), 'PORT'); // control: disabled
+      expect(normal.value).toBe('3000');
+      expect(report(await loadFiles(files, 'shape'), 'PORT')).toEqual(unknownPort);
+    });
+
+    test('an item only in a file a normal load might skip is unknown, not invalid', async () => {
+      const files = withImport('# @import(./.env.imported, enabled=eq(exec("echo dev"), "prod"))', outdent`
+        # ---
+        # @type=string(maxLength=5)
+        ONLY_IN_PROD=not-a-port
+      `);
+      expect((await loadFiles(files, 'default')).configSchema.ONLY_IN_PROD).toBeUndefined(); // control
+      expect(report(await loadFiles(files, 'shape'), 'ONLY_IN_PROD')).toEqual(unknownPort);
+    });
+
+    describe('@setValuesBulk from a skipped resolver', () => {
+      const schema = outdent`
+        # @setValuesBulk(exec("echo PORT=not-a-port"))
+        # @defaultRequired=false @defaultSensitive=false
+        # ---
+        # @type=string(maxLength=5)
+        PORT=3000
+      `;
+
+      test('can overwrite an item that already has a value', async () => {
+        const files = { '.env.schema': schema };
+        expect((await loadFiles(files, 'default')).configSchema.PORT.errors).not.toEqual([]); // control: it did
+        expect(report(await loadFiles(files, 'shape'), 'PORT')).toMatchObject({ value: 'unknown', errors: [] });
+      });
+
+      test('cannot overwrite a value from a file with a higher precedence', async () => {
+        const files = { '.env.schema': schema, '.env.local': 'PORT=4000' };
+        expect((await loadFiles(files, 'default')).configSchema.PORT.resolvedValue).toBe('4000'); // control
+        expect(report(await loadFiles(files, 'shape'), 'PORT')).toEqual({
+          value: '4000', required: false, sensitive: false, errors: [],
+        });
+      });
     });
   });
 
