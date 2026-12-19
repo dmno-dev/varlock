@@ -140,3 +140,37 @@ describe.each([
     expect(err.tip).toBe('Verify that your AWS credentials are valid and have the required permissions');
   });
 });
+
+describe.each([
+  { service: 'Secrets Manager', resolver: 'awsSecret("my-secret")', label: 'secret "my-secret"' },
+  { service: 'Parameter Store', resolver: 'awsParam("/my-parameter")', label: 'parameter "/my-parameter"' },
+])('$service request timeout', ({ resolver, label }) => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test('aborts a request that never answers', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => AbortSignal.abort());
+    // like the SDK's http handler: wait until the signal aborts, then reject with an AbortError
+    send.mockImplementation((_command, options?: { abortSignal?: AbortSignal }) => new Promise((_resolve, reject) => {
+      const abort = () => reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+      if (options?.abortSignal?.aborted) abort();
+      else options?.abortSignal?.addEventListener('abort', abort);
+    }));
+
+    const graph = await pluginTest({
+      schema: [
+        `# @plugin(${PLUGIN_PATH})`,
+        '# @initAws(region=ap-southeast-2, profile=my-sso-profile)',
+        '# ---',
+        `SECRET=${resolver}`,
+      ].join('\n'),
+      expectValues: { SECRET: Error },
+    })();
+
+    const errors = graph!.configSchema.SECRET.errors.filter((err) => !err.isWarning);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toBe(`${resolver.split('(')[0]}(): Timed out fetching ${label} after 30s`);
+    expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+  });
+});
