@@ -178,7 +178,11 @@ class DigitalOceanPluginInstance {
         tip: 'Ensure the secret values are valid JSON when extracting a specific key',
       });
     }
-    const result = lookupJsonKey(parsed, jsonKey);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)
+      || Object.values(parsed).some((value) => typeof value !== 'string')) {
+      throw new ResolutionError('Secret values are not a flat key/value map of strings');
+    }
+    const result = lookupJsonKey(parsed as Record<string, string>, jsonKey);
     if (!result.found) {
       throw new ResolutionError(`Key "${jsonKey}" not found in secret values`, {
         tip: `Available keys: ${result.availableKeys.join(', ')}`,

@@ -1,33 +1,16 @@
-/** Result of looking up a key in parsed JSON. */
+/** Result of looking up a key in a secret's values map. */
 export type JsonKeyLookup = | { found: true, value: string }
   | { found: false, availableKeys: Array<string> };
 
-function isContainer(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function toStringValue(value: unknown): string {
-  return isContainer(value) ? JSON.stringify(value) : String(value);
-}
-
 /**
- * Looks up `key` in a parsed JSON value.
+ * Looks up `key` in a DigitalOcean secret's values map.
  *
- * An exact top-level key wins, so keys that contain dots keep working. Otherwise `key` is read as a
- * dot-separated path: `db.host` reads `value.db.host`. Object and array results are returned as JSON text.
+ * DigitalOcean Secrets Manager stores each secret as a flat map of string keys to string values,
+ * so this is an exact key lookup - `key` is never interpreted as a path.
  */
-export function lookupJsonKey(parsed: unknown, key: string): JsonKeyLookup {
-  if (isContainer(parsed) && Object.prototype.hasOwnProperty.call(parsed, key)) {
-    return { found: true, value: toStringValue(parsed[key]) };
+export function lookupJsonKey(values: Record<string, string>, key: string): JsonKeyLookup {
+  if (Object.prototype.hasOwnProperty.call(values, key)) {
+    return { found: true, value: values[key] };
   }
-
-  let current: unknown = parsed;
-  for (const segment of key.split('.')) {
-    if (!isContainer(current) || !Object.prototype.hasOwnProperty.call(current, segment)) {
-      return { found: false, availableKeys: isContainer(current) ? Object.keys(current) : [] };
-    }
-    current = current[segment];
-  }
-
-  return { found: true, value: toStringValue(current) };
+  return { found: false, availableKeys: Object.keys(values) };
 }
