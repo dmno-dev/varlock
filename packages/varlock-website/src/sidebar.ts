@@ -230,6 +230,7 @@ export const sidebar: StarlightUserConfig['sidebar'] = [
             items: [
               { label: 'AWS SSM/SM', slug: 'plugins/aws-secrets' },
               { label: 'Azure Key Vault', slug: 'plugins/azure-key-vault' },
+              { label: 'DigitalOcean Secrets Manager', slug: 'plugins/digitalocean-secrets' },
               { label: 'GCP Secret Manager', slug: 'plugins/google-secret-manager' },
             ],
           },

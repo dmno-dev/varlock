@@ -70,6 +70,7 @@
     "node": ">=22"
   },
   "overrides": {
+    "cross-spawn": "^7.1.0",
     "@xmldom/xmldom": ">=0.9.10",
     "@modelcontextprotocol/sdk": ">=1.29.0",
     "esbuild": ">=0.28.1",
