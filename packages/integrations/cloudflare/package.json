@@ -85,7 +85,7 @@
     "dotenv": "^16.6.1",
     "tsdown": "catalog:",
     "varlock": "workspace:^1.26.0",
-    "vite": "^7.1.0",
+    "vite": "catalog:",
     "vitest": "catalog:"
   }
 }
