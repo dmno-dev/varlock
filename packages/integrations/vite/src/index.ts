@@ -252,6 +252,18 @@ function adoptAutoLoadedEnv(): boolean {
   return true;
 }
 
+/** the current module-level state, for a plugin instance to hold on to */
+function snapshotLoadedConfig() {
+  return {
+    env: varlockLoadedEnv,
+    configDir: loadedConfigDir,
+    isValid: configIsValid,
+    lastError: varlockLastError,
+    publicDynamicKeys,
+    replacerFn,
+  };
+}
+
 // we run this right away so the globals get injected into the vite.config file
 if (!adoptAutoLoadedEnv()) reloadConfig();
 
@@ -605,6 +617,11 @@ export function varlockVitePlugin(
   let resolvedSsrEntryCode = vitePluginOptions?.ssrEntryCode;
   let resolvedIsCloudflareTarget = vitePluginOptions?.isCloudflareTarget ?? false;
 
+  // What this instance's `config` hook loaded. The module-level state holds
+  // whatever was loaded last, which can belong to another project when several
+  // vite servers run in one process (e.g. Vitest projects).
+  let loaded = snapshotLoadedConfig();
+
   // Build the virtual init module content. This module is imported by SSR
   // entry points and evaluates before any user code because it has no
   // transitive dependencies on user modules.
@@ -614,6 +631,7 @@ export function varlockVitePlugin(
       ssrEntryCode: resolvedSsrEntryCode,
       isCloudflareTarget: resolvedIsCloudflareTarget,
       environmentName,
+      rootDir: loaded.configDir,
     });
   }
 
@@ -682,9 +700,9 @@ export function varlockVitePlugin(
   function buildClientInitCode(isDev: boolean) {
     const lines = ['globalThis.__varlockThrowOnMissingKeys = true;'];
     if (isDev) {
-      lines.push(`globalThis.__varlockValidKeys = ${JSON.stringify(Object.keys(varlockLoadedEnv?.config || {}))};`);
+      lines.push(`globalThis.__varlockValidKeys = ${JSON.stringify(Object.keys(loaded.env?.config || {}))};`);
     }
-    lines.push(`globalThis.__varlockPublicDynamicKeys = ${JSON.stringify(publicDynamicKeys)};`);
+    lines.push(`globalThis.__varlockPublicDynamicKeys = ${JSON.stringify(loaded.publicDynamicKeys)};`);
     return lines;
   }
 
@@ -794,12 +812,13 @@ See https://varlock.dev/integrations/vite/ for more details.
       } else if (isDevCommand) {
         ensureVarlockEnvFresh(loadedConfigDir);
       }
+      loaded = snapshotLoadedConfig();
 
       // we do not want to inject via config.define - instead we use @rollup/plugin-replace
 
       const hasCfPlugin = config.plugins?.flat().some((p: any) => p?.name?.includes('cloudflare'));
 
-      if (!configIsValid) {
+      if (!loaded.isValid) {
         if (isDevCommand) {
           // adjust vite's setting so it doesnt bury the error messages
           config.clearScreen = false;
@@ -839,15 +858,16 @@ See https://varlock.dev/integrations/vite/ for more details.
 
       await detectSvelteKitCloudflareTarget(config);
 
-      if (!varlockLoadedEnv) return;
+      const { env } = loaded;
+      if (!env) return;
       // inject all .env files that varlock loaded into `configFileDependencies`
       // so that vite will watch them and reload if they change
-      for (const varlockSource of varlockLoadedEnv.sources) {
+      for (const varlockSource of env.sources) {
         if (!varlockSource.enabled) continue;
-        if (varlockLoadedEnv.basePath && varlockSource.path) {
-          const absPath = path.resolve(varlockLoadedEnv.basePath, varlockSource.path);
+        if (env.basePath && varlockSource.path) {
+          const absPath = path.resolve(env.basePath, varlockSource.path);
           if (isExistingNonRegularFile(absPath)) {
-            warnNonRegularSourceOnce(absPath, varlockLoadedEnv.basePath);
+            warnNonRegularSourceOnce(absPath, env.basePath);
             continue;
           }
           config.configFileDependencies.push(absPath);
@@ -858,22 +878,22 @@ See https://varlock.dev/integrations/vite/ for more details.
     async configureServer(server) {
       debug('vite plugin - configureServer fn called');
 
-      // Always register middleware — check configIsValid dynamically on each
+      // Always register middleware — check loaded.isValid dynamically on each
       // request so the error page appears/disappears as config is fixed/broken
       server.middlewares.use((req, res, next) => {
-        if (configIsValid) return next();
+        if (loaded.isValid) return next();
         // skip HMR websocket and vite internal requests
         if (req.url?.startsWith('/@')) return next();
 
         res.statusCode = 500;
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end(buildErrorPageHtml(varlockLastError));
+        res.end(buildErrorPageHtml(loaded.lastError));
       });
     },
 
     transform(code, id, options) {
       // replace build-time ENV.x references
-      let magicString = replacerFn(this, code, id);
+      let magicString = loaded.replacerFn(this, code, id);
 
       // Detect dev vs build.
       // Use the environment API (vite 6+), falling back to command check (vite 5).
@@ -998,7 +1018,7 @@ See https://varlock.dev/integrations/vite/ for more details.
       // but the rollup-plugin-define we used as a reference did it, so we'll keep it
 
       // replace build-time ENV.x references
-      const magicString = replacerFn(this, code, chunk.fileName);
+      const magicString = loaded.replacerFn(this, code, chunk.fileName);
 
       if (!magicString) return null;
       return {
@@ -1010,9 +1030,10 @@ See https://varlock.dev/integrations/vite/ for more details.
     // this enables replacing %ENV.xxx% constants in html entry-point files
     // see https://vite.dev/guide/env-and-mode.html#html-constant-replacement
     transformIndexHtml(html) {
-      debug('transformIndexHtml called, configIsValid =', configIsValid);
-      if (!configIsValid) {
-        return buildErrorPageHtml(varlockLastError);
+      const { env, isValid, lastError } = loaded;
+      debug('transformIndexHtml called, isValid =', isValid);
+      if (!isValid) {
+        return buildErrorPageHtml(lastError);
       }
 
       //! Note on vite's built-in html constant replacement
@@ -1022,17 +1043,17 @@ See https://varlock.dev/integrations/vite/ for more details.
         // look for "%ENV.xxx%"
         /%ENV\.([a-zA-Z_][a-zA-Z0-9._]*)%/g,
         (_fullMatch, itemKey) => {
-          if (!varlockLoadedEnv.config[itemKey]) {
+          if (!env.config[itemKey]) {
             throw new Error(`Config item \`${itemKey}\` does not exist`);
-          } else if (varlockLoadedEnv.config[itemKey].isSensitive) {
+          } else if (env.config[itemKey].isSensitive) {
             // sensitive items are dynamic (not inlineable) by default, but the reason that
             // matters to the user here is the secrecy one - lead with that
             throw new Error(`Config item \`${itemKey}\` is sensitive and cannot be used in html replacements`);
-          } else if (varlockLoadedEnv.config[itemKey].isDynamic) {
+          } else if (env.config[itemKey].isDynamic) {
             throw new Error(`Config item \`${itemKey}\` is dynamic (runtime-resolved) and cannot be used in html replacements`);
           } else {
             // undefined will be turned into empty string in html replacements
-            return varlockLoadedEnv.config[itemKey].value ?? '';
+            return env.config[itemKey].value ?? '';
           }
         },
       );
