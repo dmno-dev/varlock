@@ -47,6 +47,13 @@ plugin.standardVars = {
   },
 };
 
+// The SDK sets no request timeout by default, so a connection that never answers would hang forever
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function isTimeoutError(errorName: string) {
+  return errorName === 'AbortError' || errorName === 'TimeoutError';
+}
+
 const FIX_AUTH_TIP = [
   'Verify your AWS credentials are configured correctly. Use one of the following options:',
   '  1. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables',
@@ -302,7 +309,9 @@ class AwsPluginInstance {
 
     try {
       const command = new GetSecretValueCommand({ SecretId: secretId });
-      const response: GetSecretValueCommandOutput = await client.send(command);
+      const response: GetSecretValueCommandOutput = await client.send(command, {
+        abortSignal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
 
       // Return SecretString if available, otherwise decode SecretBinary
       let secretValue: string;
@@ -330,7 +339,10 @@ class AwsPluginInstance {
       const errorName = err.name || err.__type || '';
       const errorCode = err.$metadata?.httpStatusCode;
 
-      if (errorName === 'ResourceNotFoundException' || errorCode === 404) {
+      if (isTimeoutError(errorName)) {
+        errorMessage = `Timed out fetching secret "${secretId}" after ${REQUEST_TIMEOUT_MS / 1000}s`;
+        errorTip = 'AWS Secrets Manager did not respond. Check your network connection and any custom endpoint (AWS_ENDPOINT_URL).';
+      } else if (errorName === 'ResourceNotFoundException' || errorCode === 404) {
         errorMessage = `Secret "${secretId}" not found`;
         errorTip = [
           'Verify the secret exists in AWS Secrets Manager',
@@ -411,7 +423,9 @@ class AwsPluginInstance {
         Name: name,
         WithDecryption: true,
       });
-      const response: GetParameterCommandOutput = await client.send(command);
+      const response: GetParameterCommandOutput = await client.send(command, {
+        abortSignal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
 
       if (!response.Parameter?.Value) {
         throw new ResolutionError('Parameter value is empty');
@@ -432,7 +446,10 @@ class AwsPluginInstance {
       const errorName = err.name || err.__type || '';
       const errorCode = err.$metadata?.httpStatusCode;
 
-      if (errorName === 'ParameterInvalidException' || errorName === 'ValidationException') {
+      if (isTimeoutError(errorName)) {
+        errorMessage = `Timed out fetching parameter "${name}" after ${REQUEST_TIMEOUT_MS / 1000}s`;
+        errorTip = 'AWS Systems Manager did not respond. Check your network connection and any custom endpoint (AWS_ENDPOINT_URL).';
+      } else if (errorName === 'ParameterInvalidException' || errorName === 'ValidationException') {
         errorMessage = `Invalid AWS SSM parameter name: "${name}"`;
         errorTip = 'Parameter names must start with "/" and can only contain letters, numbers, and the symbols / . - _';
       } else if (errorName === 'ParameterNotFound' || errorCode === 404) {
