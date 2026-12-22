@@ -76,6 +76,19 @@ describe('several plugin instances in one process', () => {
     expect(ssrInit).not.toContain('ONLY_B');
   });
 
+  it('builds SSR init from its own env without loading it again', async () => {
+    const a = await startServer(ROOT_A, { ssrInjectMode: 'resolved-env' });
+    await startServer(ROOT_B);
+    const { execSyncVarlock } = await import('varlock/exec-sync-varlock');
+    const loads = vi.mocked(execSyncVarlock).mock.calls.length;
+
+    const ssrInit = a.load.call({ environment: { name: 'ssr' } }, '\0varlock-ssr-init');
+
+    expect(ssrInit).toContain('"NAME":{"value":"a"');
+    expect(ssrInit).toContain('__varlockPublicDynamicKeys = ["ONLY_A"]');
+    expect(vi.mocked(execSyncVarlock).mock.calls.length).toBe(loads);
+  });
+
   it('watches the env files of its own project', async () => {
     const a = await startServer(ROOT_A);
     await startServer(ROOT_B);
