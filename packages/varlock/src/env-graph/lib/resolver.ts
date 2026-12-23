@@ -1431,14 +1431,25 @@ const LOOKS_LIKE_FN_CALL_REGEX = /^([a-zA-Z][a-zA-Z0-9_]*)\(.*\)$/s;
 const STARTS_LIKE_FN_CALL_REGEX = /^([a-zA-Z][a-zA-Z0-9_]*)\(/;
 export function getMalformedFunctionCallError(
   parsedValue: unknown,
-  opts?: { decoratorName?: string, strayText?: string },
+  opts?: {
+    decoratorName?: string,
+    strayText?: string,
+    /** functions that exist, used to also catch a call that is never closed, e.g. `exec(echo hi` */
+    registeredResolvers?: Record<string, unknown>,
+  },
 ) {
   if (!(parsedValue instanceof ParsedEnvSpecStaticValue)) return;
   if (parsedValue.data.quote || typeof parsedValue.data.rawValue !== 'string') return;
   const rawValue = parsedValue.data.rawValue.trim();
-  const fnName = opts?.strayText?.includes(')')
-    ? rawValue.match(STARTS_LIKE_FN_CALL_REGEX)?.[1]
+  const startsLikeCallTo = rawValue.match(STARTS_LIKE_FN_CALL_REGEX)?.[1];
+  let fnName = opts?.strayText?.includes(')')
+    ? startsLikeCallTo
     : rawValue.match(LOOKS_LIKE_FN_CALL_REGEX)?.[1];
+  // without the closing paren we cannot tell a call from text like `hunter(2`,
+  // so only treat it as one when it names a function that actually exists
+  const isKnownFn = !!startsLikeCallTo && !!opts?.registeredResolvers
+    && Object.hasOwn(opts.registeredResolvers, startsLikeCallTo);
+  if (!fnName && isKnownFn) fnName = startsLikeCallTo;
   if (!fnName) return;
   const subject = opts?.decoratorName ? `@${opts.decoratorName} value` : 'Value';
   return new SchemaError(`${subject} looks like a call to ${fnName}() but could not be parsed as a function call`, {

@@ -35,8 +35,10 @@ export function writeBackValue(
   const currentContents = fs.readFileSync(sourceFilePath, 'utf-8');
   const file = parseEnvSpecDotEnvFile(currentContents);
 
-  const item = file.configItems.find((i) => i.key === itemKey);
-  if (!item) {
+  // a key can be defined more than once in a file. The last definition is the one that takes effect,
+  // but every one of them is updated, so an earlier one is not left holding the old (plaintext) value
+  const items = file.configItems.filter((i) => i.key === itemKey);
+  if (!items.length) {
     return { updated: false, reason: 'item-not-found' };
   }
 
@@ -48,8 +50,10 @@ export function writeBackValue(
   }
 
   // Replace the value
-  item.data.value = dummyItem.value;
-  item.value = dummyItem.value;
+  for (const item of items) {
+    item.data.value = dummyItem.value;
+    item.value = dummyItem.value;
+  }
 
   fs.writeFileSync(sourceFilePath, file.toString());
   return { updated: true };

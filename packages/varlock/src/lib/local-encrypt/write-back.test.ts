@@ -26,6 +26,33 @@ describe('writeBackValue', () => {
     expect(fs.readFileSync(filePath, 'utf-8')).toContain('FOO=varlock("local:xyz")');
   });
 
+  it('keeps header decorators in the header when it ends with a blank line', () => {
+    // no divider after the header, which is allowed. The blank line is what separates it from the first item
+    const filePath = path.join(tmpDir, '.env.schema');
+    fs.writeFileSync(filePath, '# @defaultSensitive=false @defaultRequired=false\n\nAPI_URL=http://localhost\nSECRET=plain\n');
+    writeBackValue('SECRET', 'varlock("local:abc")', filePath);
+    expect(fs.readFileSync(filePath, 'utf-8')).toBe(
+      '# @defaultSensitive=false @defaultRequired=false\n\nAPI_URL=http://localhost\nSECRET=varlock("local:abc")',
+    );
+  });
+
+  it('keeps a free-standing comment separate from the item below it', () => {
+    const filePath = path.join(tmpDir, '.env');
+    fs.writeFileSync(filePath, 'A=1\n\n# section about B\n# notes\n\nB=2\n');
+    writeBackValue('A', 'new', filePath);
+    expect(fs.readFileSync(filePath, 'utf-8')).toBe('A=new\n\n# section about B\n# notes\n\nB=2');
+  });
+
+  it('updates every definition of a duplicated key', () => {
+    // the last one is the one that takes effect, and no earlier one should be left holding the old value
+    const filePath = path.join(tmpDir, '.env');
+    fs.writeFileSync(filePath, 'SECRET=plain-first\nOTHER=x\nSECRET=plain-second\n');
+    writeBackValue('SECRET', 'varlock("local:abc")', filePath);
+    const written = fs.readFileSync(filePath, 'utf-8');
+    expect(written).not.toContain('plain-');
+    expect(written).toBe('SECRET=varlock("local:abc")\nOTHER=x\nSECRET=varlock("local:abc")');
+  });
+
   it('returns missing-source-file when path is undefined or missing', () => {
     expect(writeBackValue('FOO', 'x', undefined)).toEqual({ updated: false, reason: 'missing-source-file' });
     expect(writeBackValue('FOO', 'x', path.join(tmpDir, 'nope.env'))).toEqual({ updated: false, reason: 'missing-source-file' });

@@ -11,7 +11,7 @@ import {
   StaticValueResolver, ArrayLiteralResolver, ObjectLiteralResolver, type Resolver, convertParsedValueToResolvers,
   getMalformedFunctionCallError,
 } from './resolver';
-import { ResolutionError, SchemaError, type VarlockError } from './errors';
+import { ResolutionError, SchemaError, VarlockError } from './errors';
 import type { EnvGraph } from './env-graph';
 import { parseKeyFilterArgs, applyKeyFilter, type KeyFilter } from './key-filter';
 import { parseDuration } from '../../lib/duration';
@@ -44,6 +44,11 @@ export abstract class DecoratorInstance {
       ...this._errors.filter((e) => e instanceof SchemaError),
       ...this._decValueResolver?.schemaErrors || [],
     ];
+  }
+
+  /** errors from resolving the decorator value (e.g. a function arg that failed), as opposed to an invalid schema */
+  get resolutionErrors(): Array<VarlockError> {
+    return this._errors.filter((e) => !(e instanceof SchemaError));
   }
 
   // error encountered during `execute` function
@@ -116,7 +121,11 @@ export abstract class DecoratorInstance {
       // unquoted value that looks like a fn call but did not parse as one
       const malformedFnCall = getMalformedFunctionCallError(
         this.parsedDecorator.value,
-        { decoratorName: this.name, strayText: this.parsedDecorator.strayText },
+        {
+          decoratorName: this.name,
+          strayText: this.parsedDecorator.strayText,
+          registeredResolvers: this.graph.registeredResolverFunctions,
+        },
       );
       if (malformedFnCall) {
         this._errors.push(malformedFnCall);
@@ -230,7 +239,7 @@ export abstract class DecoratorInstance {
     try {
       this.resolvedValue = await this.decValueResolver.resolve();
     } catch (err) {
-      this._errors.push(err as any);
+      this._errors.push(err instanceof VarlockError ? err : new ResolutionError(err as Error));
       this.resolveFailed = true;
       return;
     }
