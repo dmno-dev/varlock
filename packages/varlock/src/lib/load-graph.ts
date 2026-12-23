@@ -9,6 +9,7 @@ import { runWithWorkspaceInfo } from './workspace-utils';
 import { readVarlockPackageJsonConfig } from './package-json-config';
 import { createDebug } from './debug';
 import { selectOverridesFromInjectedEnv } from './injected-env-provenance';
+import { isEncryptedBlob, decryptEnvBlobSync } from '../runtime/crypto';
 import { getPreInjectionProcessEnv } from '../runtime/env';
 import { getActiveProxySession, getProxyResolutionViewForEnv } from '../proxy/session-registry';
 import { PROXY_CHILD_ENV_VAR } from '../proxy/env-vars';
@@ -21,10 +22,21 @@ function getGraphEnvOverridesFromRuntimeEnv() {
   // runtime auto-init re-injects the parent blob's resolved values into
   // process.env, which would otherwise clobber a command-local override
   // (`FOO=bar varlock ...`) back to the parent's value when a nested `varlock`
-  // runs under a parent `varlock run`. Overrides are the blob's recorded override
-  // keys plus any env value that diverged from what the parent injected (an
-  // override introduced after the parent resolved).
-  return selectOverridesFromInjectedEnv(process.env.__VARLOCK_ENV, getPreInjectionProcessEnv());
+  // runs under a parent `varlock run`. Unchanged parent-injected echoes are
+  // stripped while genuine overrides, child-set `@internal` inputs, and ambient
+  // env vars (such as `CI` or `NODE_ENV`) are preserved.
+  const preEnv = getPreInjectionProcessEnv();
+  let rawBlob = process.env.__VARLOCK_ENV;
+  if (rawBlob && isEncryptedBlob(rawBlob)) {
+    const key = preEnv._VARLOCK_ENV_KEY ?? process.env._VARLOCK_ENV_KEY;
+    if (!key) return undefined;
+    try {
+      rawBlob = decryptEnvBlobSync(rawBlob, key);
+    } catch {
+      return undefined;
+    }
+  }
+  return selectOverridesFromInjectedEnv(rawBlob, preEnv);
 }
 
 function normalizePkgLoadPath(pkgLoadPath: string | Array<string>): Array<string> {

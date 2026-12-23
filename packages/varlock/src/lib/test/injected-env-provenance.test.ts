@@ -149,4 +149,31 @@ describe('selectOverridesFromInjectedEnv', () => {
     expect(selectOverridesFromInjectedEnv(nonRecordedBlob, { FLAG: 'true' })).toEqual({});
     expect(selectOverridesFromInjectedEnv(nonRecordedBlob, { FLAG: 'no' })).toEqual({ FLAG: 'no' });
   });
+
+  test('preserves keys absent from the blob config while stripping unchanged parent echoes', () => {
+    // Keys not in blob.config (e.g. child-set @internal inputs like TEST_PORT, ambient
+    // CI/NODE_ENV vars driving builtins, or keys from another schema) were never injected
+    // by the parent run and must survive into fresh resolution.
+    const ciBlob = JSON.stringify({
+      overrideKeys: [],
+      config: {
+        SERVICE_URL: { value: 'http://localhost:7000', isSensitive: false },
+        VARLOCK_IS_CI: { value: false, isSensitive: false },
+        CI_MODE: { value: false, isSensitive: false },
+      },
+      settings: {},
+      sources: [],
+    });
+    expect(selectOverridesFromInjectedEnv(ciBlob, {
+      SERVICE_URL: 'http://localhost:7000',
+      VARLOCK_IS_CI: 'false',
+      CI_MODE: 'false',
+      TEST_PORT: '7001',
+      CI: 'true',
+      UNSET_EXTRA: undefined,
+    })).toEqual({
+      TEST_PORT: '7001',
+      CI: 'true',
+    });
+  });
 });

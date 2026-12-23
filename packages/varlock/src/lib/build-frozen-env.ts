@@ -37,6 +37,8 @@ export async function buildFrozenEnv(graph: EnvGraph, opts?: {
   // becomes a key the deployment platform can override at runtime - a hole in the frozen env
   // itself. A frozen env has no parent invocation, so: no overrides.
   payload.overrideKeys = [];
+  delete payload.internalKeys;
+  delete payload.builtinInputs;
 
   // the serialized form already carries each boot item's spec (`config[key].boot`)
   const bootKeys = Object.keys(payload.config).filter((k) => payload.config[k].boot);

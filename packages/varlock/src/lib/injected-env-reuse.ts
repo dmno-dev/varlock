@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getCiEnv } from '@varlock/ci-env-info';
 import type { SerializedEnvGraph } from '../env-graph';
 import { isEncryptedBlob, decryptEnvBlobSync } from '../runtime/crypto';
 import { readVarlockPackageJsonConfig } from './package-json-config';
-import { envValueMatchesBlobItem } from './injected-env-provenance';
+import { envValueMatchesBlobItem, filterParentInjectedEnvEchoes } from './injected-env-provenance';
+import { getEnvDerivedBuiltinDriftValue, hashBuiltinDriftValue } from './builtin-env-values';
 import { checkEnvSourceDrift } from './env-source-fingerprint';
 import { applyFrozenBootKeys, getBootItems } from './frozen-boot-keys';
 import {
@@ -193,6 +195,17 @@ function parseAndSanitizeBlob(rawJson: string): {
       delete parsedEnv.config[itemKey];
     }
   }
+  if (strippedInternalKeys.length) {
+    const strippedSet = new Set(strippedInternalKeys);
+    if (Array.isArray(parsedEnv.internalKeys)) {
+      const remaining = parsedEnv.internalKeys.filter((k) => !strippedSet.has(k));
+      if (remaining.length) parsedEnv.internalKeys = remaining;
+      else delete parsedEnv.internalKeys;
+    }
+    if (Array.isArray(parsedEnv.overrideKeys)) {
+      parsedEnv.overrideKeys = parsedEnv.overrideKeys.filter((k) => !strippedSet.has(k));
+    }
+  }
   return {
     parsedEnv,
     blobJson: strippedInternalKeys.length ? JSON.stringify(parsedEnv) : rawJson,
@@ -379,6 +392,44 @@ export function evaluateInjectedEnvReuse(opts: {
     if (!(itemKey in preInjectionEnv) || itemKey in bootKeys) continue;
     if (!envValueMatchesBlobItem(preInjectionEnv[itemKey], parsedEnv.config[itemKey], parsedEnv.settings)) {
       return { reuse: false, reason: `env value for ${itemKey} changed since the blob was created` };
+    }
+  }
+
+  // Internal input drift: `varlock run` strips `@internal` keys from the child env,
+  // so any internal schema key present in preInjectionEnv was set after the parent
+  // resolved (e.g. a test setup file mutating process.env before importing auto-load).
+  const internalKeysToCheck = new Set<string>([
+    ...(Array.isArray(parsedEnv.internalKeys) ? parsedEnv.internalKeys : []),
+    ...sanitized.strippedInternalKeys,
+  ]);
+  for (const internalKey of internalKeysToCheck) {
+    if (
+      typeof internalKey === 'string'
+      && Object.prototype.hasOwnProperty.call(preInjectionEnv, internalKey)
+      && preInjectionEnv[internalKey] !== undefined
+    ) {
+      return { reuse: false, reason: `internal input ${internalKey} is set in the environment` };
+    }
+  }
+
+  // Builtin input drift: re-evaluate env-derived `VARLOCK_*` builtins recorded by the
+  // parent (e.g. `VARLOCK_IS_CI` from `CI`, `VARLOCK_ENV` from `NODE_ENV`/`VITEST`)
+  // against the same de-echoed env that a fresh resolution would inspect.
+  if (
+    parsedEnv.builtinInputs
+    && typeof parsedEnv.builtinInputs === 'object'
+    && !Array.isArray(parsedEnv.builtinInputs)
+  ) {
+    const builtinEntries = Object.entries(parsedEnv.builtinInputs);
+    if (builtinEntries.length > 0) {
+      const ambientEnv = filterParentInjectedEnvEchoes(parsedEnv, preInjectionEnv) ?? preInjectionEnv;
+      const ciEnv = getCiEnv(ambientEnv);
+      for (const [builtinKey, recordedHash] of builtinEntries) {
+        const currentValue = getEnvDerivedBuiltinDriftValue(builtinKey, ciEnv, ambientEnv);
+        if (currentValue !== undefined && hashBuiltinDriftValue(currentValue) !== recordedHash) {
+          return { reuse: false, reason: `builtin var ${builtinKey} changed since the blob was created` };
+        }
+      }
     }
   }
 

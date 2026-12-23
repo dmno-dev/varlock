@@ -88,19 +88,59 @@ export function envValueMatchesBlobItem(
 }
 
 /**
- * Select the env values that should act as overrides for a fresh resolution running
- * under an injected `__VARLOCK_ENV` blob:
+ * Filter parent-injected echoes out of an env record given an already-parsed blob:
  *
- *  - keys the blob RECORDS as genuine overrides at the parent invocation (their current
- *    env value is re-read, so a changed value is honored)
- *  - any other blob config key whose current env value DIFFERS from what the parent
- *    injected. A parent echo is by definition equal to the blob's injected value, so a
- *    differing value must have been introduced deliberately after the parent resolved
- *    (e.g. `varlock run -- sh -c 'FOO=x node app.js'` where FOO was not overridden at
- *    the parent) and is a genuine override, even though the parent didn't record it.
- *
- * Unchanged parent-injected values match the blob and are excluded, preserving the core
- * rule that parent-injected values must not shadow fresh resolution.
+ *  - keys the blob records in `overrideKeys` are kept (genuine parent overrides)
+ *  - other keys present in `blob.config` are kept only when their current env value
+ *    differs from what the parent injected (an override introduced after the parent
+ *    resolved); unchanged echoes are omitted so they do not shadow fresh resolution
+ *  - keys absent from `blob.config` were never injected by the parent run (ambient
+ *    vars like `CI` or `NODE_ENV`, child-set `@internal` inputs, or keys from another
+ *    schema in a nested package), so defined values are preserved as-is
+ */
+export function filterParentInjectedEnvEchoes(
+  parsedBlob: {
+    config?: unknown,
+    settings?: InjectionSettings,
+    overrideKeys?: unknown,
+    __varlockOverrideMeta?: { overrideKeys?: unknown },
+    __varlockRunMeta?: { overrideKeys?: unknown },
+  },
+  env: Record<string, string | undefined>,
+): Record<string, string | undefined> | undefined {
+  const rawKeys = parsedBlob.overrideKeys
+    ?? parsedBlob.__varlockOverrideMeta?.overrideKeys
+    ?? parsedBlob.__varlockRunMeta?.overrideKeys;
+  if (!Array.isArray(rawKeys)) return undefined;
+
+  const overrideKeySet = new Set(normalizeOverrideKeys(rawKeys as Array<string>));
+  const config = parsedBlob.config && typeof parsedBlob.config === 'object' && !Array.isArray(parsedBlob.config)
+    ? parsedBlob.config as Record<string, BlobConfigItem>
+    : {};
+
+  const selected: Record<string, string | undefined> = {};
+  for (const key of Object.keys(env)) {
+    if (overrideKeySet.has(key)) {
+      selected[key] = env[key];
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(config, key)) {
+      const item = config[key];
+      if (!item || typeof item !== 'object' || !envValueMatchesBlobItem(env[key], item, parsedBlob.settings)) {
+        selected[key] = env[key];
+      }
+      continue;
+    }
+    if (env[key] !== undefined) {
+      selected[key] = env[key];
+    }
+  }
+  return selected;
+}
+
+/**
+ * Select the env values that should act as overrides (and ambient builtin inputs) for
+ * a fresh resolution running under an injected `__VARLOCK_ENV` blob.
  *
  * Returns undefined when the blob is missing/unparseable or carries no override
  * provenance at all (older producers), so callers can fall back to default behavior.
@@ -109,20 +149,18 @@ export function selectOverridesFromInjectedEnv(
   blob: string | undefined,
   env: Record<string, string | undefined>,
 ): Record<string, string | undefined> | undefined {
-  const overrideKeys = parseBlobOverrideKeys(blob);
-  if (!overrideKeys) return undefined;
+  if (!blob) return undefined;
 
-  const selected = selectOverrideValuesFromEnv(env, overrideKeys);
-
-  // blob is known-parseable here (parseBlobOverrideKeys succeeded)
-  const parsedBlob = JSON.parse(blob!) as { config?: unknown, settings?: InjectionSettings };
-  const config = parsedBlob.config;
-  if (config && typeof config === 'object' && !Array.isArray(config)) {
-    for (const [key, item] of Object.entries(config as Record<string, BlobConfigItem>)) {
-      if (key in selected) continue;
-      if (!(key in env)) continue; // absent (e.g. `--inject blob` mode) is not a divergence
-      if (!envValueMatchesBlobItem(env[key], item, parsedBlob.settings)) selected[key] = env[key];
-    }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(blob);
+  } catch {
+    return undefined;
   }
-  return selected;
+  if (!parsed || typeof parsed !== 'object') return undefined;
+
+  return filterParentInjectedEnvEchoes(
+    parsed as Parameters<typeof filterParentInjectedEnvEchoes>[0],
+    env,
+  );
 }
