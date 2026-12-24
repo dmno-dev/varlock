@@ -16,6 +16,8 @@ Starts an interactive onboarding process to help you get started. Will help crea
 varlock init [options]
 ```
 
+If other `.env` files contain values that match the new schema, `init` offers to delete them. It keeps a value if a file with lower precedence can set a different one for the same key, because the value is still needed as an override. Files for different environments are compared too, so it can also keep a value that you could delete.
+
 **Options:**
 - `--agent`: Run non-interactively for agent/automation workflows. Skips confirmation prompts and uses deterministic defaults for schema generation.
 

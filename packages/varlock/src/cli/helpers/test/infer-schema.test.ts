@@ -57,6 +57,16 @@ describe('detectRedundantValues', () => {
     expect(await deleteRedundant('PORT=3000', files)).toEqual(files);
   });
 
+  test.each([
+    '# @setValuesBulk(\'{"PORT":"8080"}\', format=json)\n# ---\n',
+    '# @import(./shared/.env.shared)\n# ---\n',
+  ])('keeps a value that can override one set by a header decorator', async (header) => {
+    const inLowerFile = { '.env': header, '.env.local': 'PORT=3000' };
+    expect(await deleteRedundant('PORT=3000', inLowerFile)).toEqual(inLowerFile);
+    const inSameFile = { '.env.local': `${header}PORT=3000` };
+    expect(await deleteRedundant('PORT=3000', inSameFile)).toEqual(inSameFile);
+  });
+
   test('deletes a value that is overridden by a different one', async () => {
     expect(await deleteRedundant('PORT=3000', {
       '.env': 'PORT=3000\nOTHER=1',
