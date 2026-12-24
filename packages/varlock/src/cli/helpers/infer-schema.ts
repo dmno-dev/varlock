@@ -125,6 +125,22 @@ export function ensureAllItemsExist(schemaFile: ParsedEnvSpecFile, otherFiles: A
   }
 }
 
+function isValuesFile(fileName: string) {
+  return !['.env.schema', '.env.example', '.env.sample', '.env.default'].some((prefix) => fileName.startsWith(prefix));
+}
+
+/** `.env` < `.env.local` < `.env.{env}` < `.env.{env}.local` */
+function getFilePrecedence(fileName: string) {
+  const isLocal = fileName.endsWith('.local');
+  const isEnvSpecific = fileName.replace(/\.local$/, '') !== '.env';
+  return (isEnvSpecific ? 2 : 0) + (isLocal ? 1 : 0);
+}
+
+/** these header decorators can set any key, and we do not resolve them here */
+function canSetOtherValues(parsedFile: ParsedEnvSpecFile) {
+  return parsedFile.decoratorsArray.some((d) => ['setValuesBulk', 'import'].includes(d.name));
+}
+
 export async function detectRedundantValues(
   schemaFile: ParsedEnvSpecFile,
   otherFiles: Record<string, DetectedEnvFile>,
@@ -132,18 +148,22 @@ export async function detectRedundantValues(
 ) {
   const redundantItemsBySourcePath: Record<string, Array<string>> = {};
   const schemaValues = schemaFile.toSimpleObj();
-  for (const otherFile of Object.values(otherFiles)) {
-    if (
-      otherFile.fileName.startsWith('.env.schema')
-      || otherFile.fileName.startsWith('.env.example')
-      || otherFile.fileName.startsWith('.env.sample')
-      || otherFile.fileName.startsWith('.env.default')
-    ) continue;
-
+  const valuesFiles = Object.values(otherFiles).filter((f) => isValuesFile(f.fileName));
+  for (const otherFile of valuesFiles) {
     const otherFileValues = otherFile.parsedFile.toSimpleObj();
+    // a value also overrides the bulk values and imports of its own file
+    const overriddenFiles = valuesFiles.filter(
+      (f) => f === otherFile || getFilePrecedence(f.fileName) < getFilePrecedence(otherFile.fileName),
+    );
     for (const itemKey in otherFileValues) {
       if (!(itemKey in schemaValues)) continue;
       if (otherFileValues[itemKey] !== schemaValues[itemKey]) continue;
+      // without this value, a different one from a lower precedence file would apply instead of the schema's
+      const overridesOtherValue = overriddenFiles.some(({ parsedFile }) => canSetOtherValues(parsedFile) || (
+        parsedFile.configItems.some((i) => i.key === itemKey)
+        && parsedFile.toSimpleObj()[itemKey] !== schemaValues[itemKey]
+      ));
+      if (overridesOtherValue) continue;
 
       redundantItemsBySourcePath[otherFile.fullPath] ||= [];
       redundantItemsBySourcePath[otherFile.fullPath].push(itemKey);
@@ -152,7 +172,7 @@ export async function detectRedundantValues(
       }
     }
 
-    if (opts.delete) {
+    if (opts.delete && redundantItemsBySourcePath[otherFile.fullPath]) {
       await fs.writeFile(otherFile.fullPath, otherFile.parsedFile.toString(), 'utf8');
     }
   }
