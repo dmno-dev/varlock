@@ -100,6 +100,24 @@ describe('getSensitivePlaintextImportValue', () => {
     }, item.value)).toBe('secret-value');
   });
 
+  test.each(['12345678', '-1.5', 'true'])('imports the unquoted value %s as text', (value) => {
+    const item = parseConfigItem(`API_KEY=${value}`);
+
+    expect(getSensitivePlaintextImportValue({
+      isSensitive: true,
+      defs: [{ source: { type: 'schema' } }],
+    }, item.value)).toBe(value);
+  });
+
+  test.each(['', '""', 'undefined'])('skips the empty value `%s`', (value) => {
+    const item = parseConfigItem(`API_KEY=${value}`);
+
+    expect(getSensitivePlaintextImportValue({
+      isSensitive: true,
+      defs: [{ source: { type: 'schema' } }],
+    }, item.value)).toBeUndefined();
+  });
+
   test('skips non-sensitive plaintext values', () => {
     const item = parseConfigItem('PUBLIC_VALUE=hello');
 

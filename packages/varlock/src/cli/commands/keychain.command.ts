@@ -134,8 +134,9 @@ export function getSensitivePlaintextImportValue(
   if (!schemaItem?.isSensitive || !hasSchemaDefinition) return undefined;
   if (!(value instanceof ParsedEnvSpecStaticValue)) return undefined;
   const unescapedValue = value.unescapedValue;
-  if (typeof unescapedValue !== 'string' || unescapedValue === '') return undefined;
-  return unescapedValue;
+  if (unescapedValue === undefined || unescapedValue === '') return undefined;
+  // unquoted numbers and booleans are parsed as such, but they are plaintext too
+  return String(unescapedValue);
 }
 
 type SchemaItemLike = { isSensitive?: boolean; defs?: Array<{ source?: { type?: string } }> };

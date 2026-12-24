@@ -53,12 +53,13 @@ async function encryptFile(keyId: string, filePath: string) {
     // Skip items already using varlock() or another function call
     if (itemDef.parsedValue instanceof ParsedEnvSpecFunctionCall) continue;
 
-    // Only encrypt items with actual static string values
+    // Only encrypt items with actual static values. Unquoted numbers and booleans are parsed as
+    // such, but they are plaintext too (the parser only does this if `String()` gives the original back)
     if (!(itemDef.parsedValue instanceof ParsedEnvSpecStaticValue)) continue;
     const val = itemDef.parsedValue.unescapedValue;
-    if (val === undefined || val === '' || typeof val !== 'string') continue;
+    if (val === undefined || val === '') continue;
 
-    itemsToEncrypt.push({ key, value: val });
+    itemsToEncrypt.push({ key, value: String(val) });
   }
 
   if (itemsToEncrypt.length === 0) {

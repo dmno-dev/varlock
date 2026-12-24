@@ -1,11 +1,15 @@
 import {
   afterEach, beforeEach, describe, expect, test, vi,
 } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 
 vi.mock('../../../lib/local-encrypt', () => ({
   ensureKey: vi.fn(),
   encryptValue: vi.fn(async () => 'encrypted-payload'),
+  getBackendType: vi.fn(() => ({ type: 'file' })),
   getBackendInfo: vi.fn(() => ({
     type: 'file-based',
     hardwareBacked: false,
@@ -21,7 +25,8 @@ vi.mock('../../helpers/prompts', () => ({
   }),
 }));
 
-import { password } from '../../helpers/prompts';
+import { multiselect, password } from '../../helpers/prompts';
+import { encryptValue } from '../../../lib/local-encrypt';
 import { commandFn } from '../encrypt.command.js';
 
 const originalStdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin')!;
@@ -114,5 +119,41 @@ describe('encrypt command output', () => {
   test('--key rejects invalid key names', async () => {
     await expect(commandFn({ values: { key: 'BAD KEY' } } as any))
       .rejects.toThrow('Invalid key name');
+  });
+});
+
+describe('encrypt --file', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'varlock-encrypt-')));
+    vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
+    vi.mocked(multiselect).mockImplementation(async (opts: any) => opts.initialValues);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('encrypts sensitive values that look like a number or boolean', async () => {
+    spyOutput();
+    fs.writeFileSync(path.join(tmpDir, '.env.schema'), [
+      '# @defaultSensitive=false',
+      '# ---',
+      ...['TEXT', 'PIN', 'FLAG', 'EMPTY'].map((key) => `# @sensitive\n${key}=`),
+      'PORT=',
+    ].join('\n'));
+    const envFile = path.join(tmpDir, '.env.local');
+    fs.writeFileSync(envFile, 'TEXT=abc\nPIN=12345678\nFLAG=true\nEMPTY=\nPORT=3000\n');
+
+    await commandFn({ values: { file: envFile } } as any);
+
+    expect(vi.mocked(encryptValue).mock.calls.map(([value]) => value)).toEqual(['abc', '12345678', 'true']);
+    const encrypted = 'varlock("local:encrypted-payload")';
+    expect(fs.readFileSync(envFile, 'utf-8')).toContain(
+      `TEXT=${encrypted}\nPIN=${encrypted}\nFLAG=${encrypted}\nEMPTY=\nPORT=3000`,
+    );
   });
 });

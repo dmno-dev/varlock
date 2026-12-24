@@ -62,7 +62,7 @@ echo "DB_PASSWORD=$(varlock encrypt)" >> .env.local
 Piping via stdin avoids exposing secrets in your shell history. Prefer `printf '%s'` over `echo` to avoid a trailing newline (varlock strips a single trailing newline either way).
 :::
 
-In file mode, varlock loads the env graph, identifies `@sensitive` items with plaintext values, and lets you select which to encrypt in-place.
+In file mode, varlock loads the env graph, identifies `@sensitive` items with plaintext values, and lets you select which to encrypt in-place. This includes values that look like a number or boolean, such as `PIN=12345678`.
 
 :::tip
 Use `varlock encrypt --file .env.local` after adding new secrets to quickly encrypt them all at once.
