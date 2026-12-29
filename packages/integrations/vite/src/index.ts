@@ -181,7 +181,15 @@ function applyLoadedEnv(cwd: string | undefined, prevItemCount: number) {
 function reloadConfig(cwd?: string) {
   debug('loading config - count =', ++loadCount, cwd ? `(cwd: ${cwd})` : '');
   const prevItemCount = Object.keys(varlockLoadedEnv?.config || {}).length;
-  loadedConfigDir = path.resolve(cwd ?? process.cwd());
+  const configDir = path.resolve(cwd ?? process.cwd());
+  if (configDir !== loadedConfigDir) {
+    // if this load fails without any output, the state must not stay the one of
+    // another project
+    varlockLoadedEnv = undefined as unknown as SerializedEnvGraph;
+    varlockLastError = undefined;
+    lastErrorAt = 0;
+  }
+  loadedConfigDir = configDir;
   try {
     const { stdout } = execSyncVarlock('load --format json-full --compact', {
       fullResult: true,
@@ -801,13 +809,13 @@ See https://varlock.dev/integrations/vite/ for more details.
       // An integration can override this via `rootDir` when its framework
       // points vite's `root` at a source subdirectory instead of the project
       // root (e.g. Nuxt 4, whose `root` is the `app/` srcDir).
-      const rootDirSource = vitePluginOptions?.rootDir ?? config.root;
-      const projectRoot = rootDirSource ? path.resolve(rootDirSource) : undefined;
+      // Vite fills in its default root, the cwd, only after this hook.
+      const projectRoot = path.resolve(vitePluginOptions?.rootDir ?? config.root ?? process.cwd());
       // Compare against where the config was actually loaded from, not cwd —
       // an integration may already have reloaded from `projectRoot` before this
       // hook ran (see `buildVarlockSsrInitCode`), and cwd is not the project
       // root when a framework CLI is pointed elsewhere (`nuxt build --cwd`).
-      const rootDiffersFromLoaded = !!(projectRoot && projectRoot !== loadedConfigDir);
+      const rootDiffersFromLoaded = projectRoot !== loadedConfigDir;
 
       // On a dev restart this module stays cached, so only this hook can
       // reload - but only when the env is actually stale (an env file changed
@@ -816,7 +824,7 @@ See https://varlock.dev/integrations/vite/ for more details.
       if (rootDiffersFromLoaded) {
         reloadConfig(projectRoot);
       } else if (isDevCommand) {
-        ensureVarlockEnvFresh(loadedConfigDir);
+        ensureVarlockEnvFresh(projectRoot);
       }
       loaded = snapshotLoadedConfig();
 

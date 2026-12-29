@@ -31,7 +31,7 @@ const ROOT_B = path.resolve('/projects/b');
 type PluginHooks = Record<string, (...args: Array<any>) => any>;
 
 /** creates a plugin instance and runs its `config` hook, as a new vite server would */
-async function startServer(root: string, options?: Record<string, unknown>) {
+async function startServer(root: string | undefined, options?: Record<string, unknown>) {
   const { varlockVitePlugin } = await import('../src/index');
   const plugin: PluginHooks = varlockVitePlugin(options)
     .find((p: { name: string }) => p.name === 'inject-varlock-config');
@@ -104,6 +104,30 @@ describe('several plugin instances in one process', () => {
 
     expect(a.transformIndexHtml('%ENV.NAME%')).toBe('a');
     expect(broken.transformIndexHtml('%ENV.NAME%')).toContain('config error');
+  });
+
+  it('does not use the env of another project when its own cannot be loaded', async () => {
+    await startServer(ROOT_A);
+    const broken = await startServer(path.resolve('/projects/broken'), { ssrInjectMode: 'resolved-env' });
+
+    const code = 'export const name = ENV.NAME;';
+    expect(broken.transform.call(transformContext, code, '/projects/broken/x.js')?.code ?? code).not.toContain('"a"');
+    expect(broken.load.call(transformContext, '\0virtual:varlock-client-init')).not.toContain('ONLY_A');
+    expect(broken.load.call({ environment: { name: 'ssr' } }, '\0varlock-ssr-init')).not.toContain('ONLY_A');
+
+    const config = { plugins: [], configFileDependencies: [] as Array<string> };
+    await broken.configResolved(config);
+    expect(config.configFileDependencies).toEqual([]);
+  });
+
+  it('loads the env of the working directory when no root is set', async () => {
+    const name = path.basename(process.cwd());
+    const first = await startServer(undefined);
+    await startServer(ROOT_A);
+    const second = await startServer(undefined);
+
+    expect(first.transformIndexHtml('%ENV.NAME%')).toBe(name);
+    expect(second.transformIndexHtml('%ENV.NAME%')).toBe(name);
   });
 
   it('uses the reloaded env when its server restarts', async () => {
