@@ -1538,10 +1538,10 @@ export class EnvGraph {
             await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
             await fs.promises.writeFile(outputPath, src, 'utf-8');
           } catch (err) {
-            // codegen (ignoreAutoFalse) is an explicit request to write types, so it should fail.
-            // run/load/proxy/freeze generate implicitly and should not block the command.
+            // `varlock codegen` was asked to write the file. Everywhere else it is a side effect, and the
+            // app must still start where the folder cannot be written (non-root or read-only container)
             if (opts?.ignoreAutoFalse) throw err;
-            console.warn(`⚠️ Failed to write generated types to ${outputPath}: ${(err as Error).message}`);
+            console.warn(`[varlock] ⚠️  Could not write the file for @${decoratorName}: ${(err as Error).message}`);
             continue;
           }
         }

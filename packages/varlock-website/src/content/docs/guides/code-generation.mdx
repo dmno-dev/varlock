@@ -72,6 +72,8 @@ Set `auto=false` on any generator to skip it during `load`/`run`, then regenerat
 # @generateTsTypes(path=./env.d.ts, auto=false)
 ```
 
+If the file cannot be written during `load`/`run`, for example in a container that runs as a non-root user, varlock shows a warning and continues. `varlock codegen` fails instead.
+
 ## Extending with plugins
 
 Code generation is contributed through a registry, and [plugins](/guides/plugins/) can register their own generators using the same mechanism the built-in ones use. A generator is a root decorator name plus a `generate` function that receives the resolved schema and returns file contents:
