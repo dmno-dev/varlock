@@ -1,0 +1,177 @@
+---
+title: Cubicle
+description: Using varlock with Cubicle Boxes, from passing resolved and validated env vars to a command to running the credential proxy so agent Boxes only hold placeholders.
+---
+
+[Cubicle](https://cubicle.sh/) runs full Linux virtual machines, called Boxes, each with its own kernel, a persistent disk, Docker, and `sudo`. Environment variables are passed with each command, which makes the orchestrator that sends the commands the natural place for varlock to resolve configuration.
+
+For workloads you trust with credentials, [pass resolved values](#passing-resolved-values). For agentic workloads, use a [broker Box](#credential-proxy-the-broker-box): one Box runs the [credential proxy](/guides/proxy/) and holds the real values, while agent Boxes connect through the built-in tunnel with [placeholders](/guides/proxy/rules/#placeholders).
+
+The examples use varlock **1.26.0** and **`@cubicle-hq/sdk` 0.5.4**, with Node 24+ or Bun to run the TypeScript. Pin the proxy version while it is in [preview](/guides/proxy/):
+
+```bash
+npm install varlock@1.26.0 @cubicle-hq/sdk@0.5.4
+```
+
+Set `CB_SDK_API_KEY` in the orchestration environment to a [Cubicle API key](https://cubicle.sh/docs/authentication/) with `write` scope. The key creates and deletes Boxes and is never sent to a guest.
+
+## Passing resolved values
+
+Run your orchestrator under [`varlock run`](/reference/cli/load-and-run/) (or import [`varlock/auto-load`](/integrations/javascript/)) to resolve and validate its configuration. Pass only the values the workload needs through the command's `env`:
+
+```ts title="orchestrate.ts"
+import 'varlock/auto-load';
+import { Cubicle } from '@cubicle-hq/sdk';
+
+const { API_KEY } = process.env;
+if (!API_KEY) throw new Error('Set API_KEY');
+
+const cubicle = new Cubicle(); // reads CB_SDK_API_KEY
+const box = await cubicle.boxes.create({ size: 'small', pauseOnIdleSeconds: 900 });
+try {
+  // The workload can read the real API_KEY from its environment.
+  const result = await box.exec(['sh', '-c', 'test -n "$API_KEY"'], { env: { API_KEY } });
+  if (result.exitCode !== 0) throw new Error('Command failed in the Box');
+} finally {
+  await box.delete();
+}
+```
+
+The real value passes through Cubicle's API and is readable by code inside the Box while the command runs. Cubicle leaves `env` out of the [command history](https://cubicle.sh/docs/guides/run-commands/) and removes it when the command ends. Arguments and output are different: every member of the organization can read them (arguments for 7 days, output for 48 hours), so keep secrets out of both.
+
+## Credential proxy: the broker Box
+
+One Box runs `varlock proxy start --expose`. A public [preview URL](https://cubicle.sh/docs/guides/previews/) carries the WebSocket tunnel, and agent Boxes connect with `varlock proxy run --url`. The command fetches the broker's child-view environment and public CA certificates, then wires a loopback proxy for the workload. The real API key and CA private key stay in the broker.
+
+```text
+[agent Box]                             [broker Box]
+  varlock proxy run --url  -- wss -->     proxy :8080 + tunnel
+  (loopback proxy + workload)             (Cubicle preview URL)
+```
+
+### Schema setup
+
+Create a broker schema containing only the values your agents need:
+
+```env-spec title=".env.schema"
+# @proxyConfig={egress="strict"}
+# ---
+
+# @sensitive @required
+# @proxy(domain="api.example.com", path="/v1/**", substituteIn=["header:authorization"])
+# @placeholder=vlk_placeholder_api_key
+API_KEY=
+```
+
+`API_KEY` and `api.example.com` stand for your workload's credential and API host. Replace the domain and path with the destinations the workload needs. Supply the real value through the orchestrator's environment, an uncommitted `.env.local`, or your existing [secret resolver](/guides/plugins/). The example below only checks placeholder delivery, so a non-secret test value is enough to try it.
+
+[`egress="strict"`](/guides/proxy/rules/#egress-modes) blocks proxied requests that do not match a rule. A narrow `@proxy` rule alone does not do that: egress is permissive by default. The explicit [`@placeholder`](/guides/proxy/rules/#placeholders) makes the handoff easy to check; use a format your client accepts when adapting the example.
+
+### Start the broker and agent
+
+Save this alongside the schema as a separate `orchestrate.ts`. The orchestrator resolves `API_KEY` once and passes it only to the broker:
+
+```ts title="orchestrate.ts"
+import 'varlock/auto-load';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { Cubicle, type Box } from '@cubicle-hq/sdk';
+
+const { API_KEY } = process.env;
+if (!API_KEY) throw new Error('Set API_KEY');
+
+const cubicle = new Cubicle(); // reads CB_SDK_API_KEY
+const proxyToken = randomUUID();
+const schema = readFileSync('.env.schema', 'utf8');
+const VARLOCK = '/home/cubicle/.local/bin/varlock';
+const boxes: Box[] = [];
+
+async function run(box: Box, script: string, env: Record<string, string> = {}) {
+  const result = await box.exec(['sh', '-c', script], { env, timeoutSeconds: 300 });
+  if (result.exitCode !== 0) {
+    throw new Error(`Command failed in Box ${box.id}: ${result.stderr}`);
+  }
+  return result;
+}
+
+async function createBox() {
+  // pauseOnIdleSeconds: an idle Box pauses itself if cleanup never runs.
+  const box = await cubicle.boxes.create(
+    { size: 'small', pauseOnIdleSeconds: 900 },
+    { wait: false },
+  );
+  boxes.push(box);
+  await box.waitUntilReady();
+  // The standalone binary does not depend on the guest's Node version.
+  await run(box,
+    'curl -fsSL https://varlock.dev/install.sh -o /tmp/install-varlock.sh'
+    + ' && sh /tmp/install-varlock.sh --version=1.26.0 --dir=/home/cubicle/.local/bin');
+  return box;
+}
+
+try {
+  const broker = await createBox();
+  await run(broker, 'mkdir -p /home/cubicle/proj');
+  await broker.files.write('/home/cubicle/proj/.env.schema', schema);
+  // Log to a file in the Box: command output is readable by the whole organization.
+  await broker.commands.start(
+    ['sh', '-c', `exec ${VARLOCK} proxy start --path /home/cubicle/proj --expose --port 8080`
+      + ' > /home/cubicle/proxy.log 2>&1'],
+    { env: { API_KEY, VARLOCK_PROXY_TOKEN: proxyToken }, timeoutSeconds: 900 },
+  );
+  // A bare GET returns 400; this checks that the listener is accepting connections.
+  await run(broker,
+    "until curl -s -o /dev/null --proxy '' http://127.0.0.1:8080; do sleep 0.2; done");
+
+  const preview = await broker.previews.create(8080, { public: true });
+  const brokerUrl = new URL(preview.url);
+  brokerUrl.protocol = 'wss:';
+
+  const agent = await createBox();
+  const result = await run(agent, String.raw`
+    ${VARLOCK} proxy run --url "$VARLOCK_PROXY_URL" -- sh -c '
+      test "$API_KEY" = vlk_placeholder_api_key && echo "Placeholder received"
+    '
+  `, { VARLOCK_PROXY_TOKEN: proxyToken, VARLOCK_PROXY_URL: brokerUrl.toString() });
+  console.log(result.stdout.trim()); // Placeholder received
+} finally {
+  // Wait for every deletion, even if one fails.
+  const cleanup = await Promise.allSettled(boxes.map((box) => box.delete()));
+  cleanup.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      console.error(`Cleanup failed; delete Box ${boxes[index].id} manually`);
+      process.exitCode = 1;
+    }
+  });
+}
+```
+
+Run with `node orchestrate.ts` or `bun run orchestrate.ts`. The check confirms placeholder delivery without calling another API. Once your workload is installed in the agent Box, replace the `sh -c` check with its command. The agent needs no `.env` files or resolver credentials: `proxy run --url` adopts the broker's placeholder environment over the authenticated tunnel.
+
+The preview is deliberately public at Cubicle's layer. Private previews expect a token header or a browser session, which `proxy run --url` does not send. Varlock's own data-plane token authenticates the tunnel instead. Cubicle terminates the outer TLS and can see that token and the bootstrap environment; the broker and Cubicle's infrastructure are inside your trust boundary.
+
+Only [proxy-aware clients](/guides/proxy/running/#client-compatibility) use the injected proxy and CA settings. curl honors them, and `proxy run --url` sets `NODE_USE_ENV_PROXY=1` so Node 24+ `fetch` does too. Clients that ignore the settings bypass the broker and do not receive an injected credential.
+
+### Egress and trust model
+
+This recipe separates the agent from the real credential, but it does **not** force all guest traffic through varlock. Commands in a Box run as a user with passwordless `sudo`, outbound internet access is open, and Cubicle has no egress allowlist. Guest code can bypass the proxy settings. A direct connection does not receive varlock's key, but it can still send other data out. Varlock's local `--sandbox` flag cannot be combined with `--url`.
+
+Boxes cannot reach each other over a private network, even in the same organization, so the preview URL is the only path from an agent to the broker.
+
+The broker token is shared by the session's clients and authorizes whatever its rules permit. Use separate brokers for workloads with different permissions. Keep non-sensitive bootstrap values suitable for the guest, and avoid [`@proxy=passthrough`](/guides/proxy/rules/#controlling-what-the-agent-sees) for credentials. Bind secrets only to APIs you trust not to return them; response scrubbing has [limits](/guides/proxy/#limitations).
+
+For a longer-lived broker, raise `timeoutSeconds` on the proxy command: Cubicle ends the command when it runs out (the maximum is 7 days). Until then the running command keeps the broker from pausing on idle. Pausing the broker yourself ends the proxy, so start it again afterwards. [`varlock proxy audit`](/guides/proxy/running/#auditing) shows requests and policy decisions, and [`--persist-ca`](/guides/proxy/running/#pinning-the-port-and-ca-location), with `--cert-dir`, can preserve CA trust across restarts on the broker only.
+
+### Cleanup
+
+`proxy run --url` closes its loopback listener and removes its temporary CA files when the child exits. The example deletes both disposable Boxes in `finally`, including after setup failures. If the orchestrator dies before cleanup, `pauseOnIdleSeconds` [pauses](https://cubicle.sh/docs/guides/pausing/) each Box after 15 idle minutes, for the broker counted from the moment its proxy command reaches `timeoutSeconds`. A paused Box keeps its disk, so this does not replace deletion.
+
+If you keep the broker and delete only an agent, its token remains valid. Restart the broker with a fresh token to revoke access, and give it only to the clients that should continue.
+
+## Other topologies
+
+The same agent-side command reaches a broker on your own machine or existing infrastructure. Keep the broker separate from the agent and use a reachable URL that carries WebSockets; use `wss://` across the public internet. See the [topologies overview](/sandboxes/overview/#topologies) and [remote proxy mode](/guides/proxy/running/#remote-proxy-start---expose--proxy-run---url).
+
+:::note[Compared to Cubicle's credential injection]
+Cubicle can also [inject a stored secret](https://cubicle.sh/docs/guides/environments/#egress-proxy-credential-injection-opt-in) into HTTPS requests to hosts you name, so the Box only holds a `cb_sec_...` marker. That keeps the key out of the agent without a broker. The varlock proxy adds resolution from your existing secret manager through [plugins](/guides/plugins/), [strict egress](/guides/proxy/rules/#egress-modes) for proxied requests, your own audit log, and one `.env.schema` that works the same on every platform.
+:::
