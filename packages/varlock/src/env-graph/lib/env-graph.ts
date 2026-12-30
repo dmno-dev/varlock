@@ -1534,8 +1534,16 @@ export class EnvGraph {
         const existing = await fs.promises.readFile(outputPath, 'utf-8').catch(() => undefined);
         if (existing !== src) {
           // ensure the target directory exists (e.g. `path=env/env.go` or `path=src/env.rs`)
-          await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
-          await fs.promises.writeFile(outputPath, src, 'utf-8');
+          try {
+            await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
+            await fs.promises.writeFile(outputPath, src, 'utf-8');
+          } catch (err) {
+            // codegen (ignoreAutoFalse) is an explicit request to write types, so it should fail.
+            // run/load/proxy/freeze generate implicitly and should not block the command.
+            if (opts?.ignoreAutoFalse) throw err;
+            console.warn(`⚠️ Failed to write generated types to ${outputPath}: ${(err as Error).message}`);
+            continue;
+          }
         }
         generatedCount++;
       }

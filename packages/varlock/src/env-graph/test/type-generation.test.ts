@@ -940,6 +940,58 @@ describe('type generation', () => {
       expect(keys).not.toContain('SECRET_INTERNAL');
     });
 
+    test('warns but does not fail when generated types cannot be written during implicit generation', async () => {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'varlock-codegen-'));
+      const blockedDir = path.join(baseDir, 'blocked');
+      await fs.promises.mkdir(blockedDir);
+      await fs.promises.chmod(blockedDir, 0o555);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      const g = await loadGraph({
+        envFile: outdent`
+          # @generateTsTypes(path=${blockedDir}/nested/env.d.ts)
+          # ---
+          ITEM=val
+        `,
+      });
+      try {
+        const { generatedCount } = await g.runCodeGeneratorsIfNeeded();
+        expect(generatedCount).toBe(0);
+        expect(warnSpy).toHaveBeenCalledOnce();
+        expect(warnSpy.mock.calls[0][0]).toContain('Failed to write generated types');
+        expect(warnSpy.mock.calls[0][0]).toContain('env.d.ts');
+      } finally {
+        warnSpy.mockRestore();
+        await fs.promises.chmod(blockedDir, 0o755);
+        await fs.promises.rm(baseDir, { recursive: true, force: true });
+      }
+    });
+
+    test('still fails when codegen command cannot write generated types', async () => {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'varlock-codegen-'));
+      const blockedDir = path.join(baseDir, 'blocked');
+      await fs.promises.mkdir(blockedDir);
+      await fs.promises.chmod(blockedDir, 0o555);
+
+      const g = await loadGraph({
+        envFile: outdent`
+          # @generateTsTypes(path=${blockedDir}/nested/env.d.ts)
+          # ---
+          ITEM=val
+        `,
+      });
+      try {
+        await expect(g.runCodeGeneratorsIfNeeded({ ignoreAutoFalse: true })).rejects.toThrow();
+      } finally {
+        await fs.promises.chmod(blockedDir, 0o755);
+        await fs.promises.rm(baseDir, { recursive: true, force: true });
+      }
+    });
+
     test('@disableProcessEnvInjection defaults the process.env augmentation off (TS)', async () => {
       const currentDir = path.dirname(expect.getState().testPath!);
       const relPath = '.tmp-disable-injection.d.ts';
