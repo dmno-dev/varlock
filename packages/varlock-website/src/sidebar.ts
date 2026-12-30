@@ -274,6 +274,7 @@ export const sidebar: StarlightUserConfig['sidebar'] = [
             items: [
               { label: 'Boat', slug: 'sandboxes/boat' },
               { label: 'boxd', slug: 'sandboxes/boxd' },
+              { label: 'Cubicle', slug: 'sandboxes/cubicle' },
               { label: 'E2B', slug: 'sandboxes/e2b' },
               { label: 'Fly.io', slug: 'sandboxes/flyio' },
               { label: 'Modal', slug: 'sandboxes/modal' },
