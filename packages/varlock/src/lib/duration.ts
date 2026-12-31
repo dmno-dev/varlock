@@ -93,6 +93,10 @@ export function parseDuration(input: string | number): number {
 
       ms = value * multiplier;
     }
+
+    if (!Number.isFinite(ms)) {
+      throw new Error(`Invalid duration: "${input}" - must be a finite number`);
+    }
   }
 
   const rounded = Math.round(ms);
