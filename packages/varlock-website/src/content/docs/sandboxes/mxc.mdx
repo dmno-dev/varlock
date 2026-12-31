@@ -7,13 +7,13 @@ description: Wire MXC through varlock proxy on Windows
 
 [Microsoft eXecution Containers (MXC)](https://github.com/microsoft/mxc) is an open-source (MIT), policy-driven sandbox SDK. On Windows 11 24H2+ its default backend is `processcontainer` (AppContainer-style process isolation). It does **not** broker credentials; it can force outbound HTTP(S) through a localhost proxy, which is the hook for varlock.
 
-:::caution[Preview]
-MXC is an early public preview. Microsoft documents that some generated policies are still overly permissive and should not be treated as a hard security boundary yet. Pair it with varlock for credential isolation, and keep tightening MXC filesystem policy as the project matures.
+:::note[Diagnostic data]
+MXC's official Windows builds send required diagnostic data to Microsoft, and there is no setting to turn it off. See [MXC's telemetry docs](https://github.com/microsoft/mxc/blob/main/docs/telemetry.md) for what is sent.
 :::
 
 ### Install
 
-Requires Windows 11 24H2+ (build 26100+) for `processcontainer`, and Node.js 18+.
+Requires a [Windows 11 build that supports `processcontainer`](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/os-version-support.md) and Node.js 24.21+ (or 26.8+).
 
 ```powershell
 npm install @microsoft/mxc-sdk
@@ -21,65 +21,64 @@ npm install @microsoft/mxc-sdk
 
 ### Wire MXC through varlock
 
-1. Start the proxy on the host with a fixed port, so `mxc-agent.json` can name it up front:
+1. Start the proxy on the host, from your project folder. `--cert-dir` keeps the CA cert inside the project, where the sandbox can read it:
 
 ```powershell
-varlock proxy start --port 54321
+varlock proxy start --cert-dir ./.varlock-proxy
 ```
 
-2. In PowerShell, load placeholders + CA trust from JSON (bash-style `eval "$(varlock proxy env)"` is for Unix shells; on Windows prefer `--format json`):
+2. Save this script in the project. It must be an ES module, so use the `.mts` extension:
 
-```powershell
-$envMap = varlock proxy env --format json | ConvertFrom-Json
-$envMap.PSObject.Properties | ForEach-Object { Set-Item -Path "Env:$($_.Name)" -Value $_.Value }
-```
+```typescript title="run-sandboxed-agent.mts"
+import { execSync } from 'node:child_process';
+import { policy, spawnWithExtendedOptions } from '@microsoft/mxc-sdk/v1';
 
-3. Point MXC's process-container network at that port. MXC's [external proxy example](https://github.com/microsoft/mxc/blob/main/docs/examples.md) routes sandbox traffic to `localhost:<port>`:
+// --full includes the placeholders as well as the proxy address and CA paths
+const varlockEnv = JSON.parse(
+  execSync('varlock proxy env --full --format json', { encoding: 'utf8' }),
+);
 
-```json title="mxc-agent.json"
-{
-  "script": "claude",
-  "timeout": 0,
-  "processContainer": {
-    "name": "varlock-agent",
-    "capabilities": ["internetClient"]
+const child = await spawnWithExtendedOptions({
+  command: `cmd.exe /c ${process.argv.slice(2).join(' ')}`,
+  workingDirectory: process.cwd(),
+  // the sandbox does not inherit this shell's environment
+  environment: { ...varlockEnv, PATH: process.env.PATH },
+  inheritDefaultEnvironment: true,
+  filesystem: {
+    readwritePaths: [process.cwd()],
+    // lets the sandbox read the tools on your PATH
+    readonlyPaths: policy.filesystem.getAvailableToolsPolicy(process.env).readonlyPaths,
   },
-  "filesystem": {
-    "readwritePaths": ["C:\\path\\to\\your\\project"]
+  network: {
+    egress: { default: 'deny' },
+    // MXC requires both of these to reach a proxy running on the host
+    ingress: { default: 'allow', hostLoopback: 'allow' },
+    runtimeConfig: { networkProxy: varlockEnv.HTTPS_PROXY },
   },
-  "network": {
-    "proxy": { "localhost": 54321 }
-  }
+  // most command-line tools fail to start on Windows without UI access
+  ui: { disable: false },
+}, { stdio: 'inherit' });
+
+try {
+  process.exitCode = (await child.wait()).exitCode;
+} finally {
+  child.dispose();
 }
 ```
 
-Match the port to the `--port` you chose in step 1, and set `readwritePaths` to your project. Keep `@proxyConfig={egress="strict"}` in `.env.schema` so only declared hosts get secrets. Host allow/block lists are not enforced on Windows yet in MXC; varlock's egress rules cover injection scope.
-
-4. Launch with a small Node script (or `wxc-exec.exe` if you build the native binary from the [MXC repo](https://github.com/microsoft/mxc)):
-
-```typescript title="run-sandboxed-agent.ts"
-import { readFileSync } from 'node:fs';
-import { spawnSandboxFromConfig } from '@microsoft/mxc-sdk';
-
-const proxyUrl = process.env.HTTPS_PROXY;
-if (!proxyUrl) {
-  throw new Error('Load varlock proxy env first (HTTPS_PROXY missing)');
-}
-const port = Number(new URL(proxyUrl).port);
-
-const config = JSON.parse(readFileSync('./mxc-agent.json', 'utf8'));
-config.network = { proxy: { localhost: port } };
-config.script = process.argv.slice(2).join(' ') || config.script;
-
-const child = spawnSandboxFromConfig(config, { usePty: true });
-child.on('exit', (code: number | null) => process.exit(code ?? 1));
-```
+3. Launch the agent through it, from a second terminal in the same folder:
 
 ```powershell
-npx tsx run-sandboxed-agent.ts claude
+node run-sandboxed-agent.mts claude
 ```
 
-The child inherits the placeholder + CA environment you set in PowerShell. MXC's `network.proxy` steers AppContainer egress at varlock on loopback, which the host process can reach.
+The sandbox can only reach the network through varlock, even if a tool ignores the proxy variables. Keep `@proxyConfig={egress="strict"}` in `.env.schema` so varlock blocks hosts you haven't declared.
+
+The agent can write only to the project folder. If it keeps settings or logins elsewhere, such as `%USERPROFILE%\.claude`, add those folders to `readwritePaths`. Don't add folders that hold real secrets.
+
+:::note[Host loopback]
+`hostLoopback: 'allow'` is needed because varlock is an ordinary desktop process. MXC describes this as a [weaker setup](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/networking.md) than one with a packaged proxy, as it doesn't check which process is listening on the proxy port.
+:::
 
 :::tip[WSL on Windows]
 If you already develop under WSL2, you can run the [Fence](/sandboxes/fence/) or [bubblewrap](/sandboxes/bubblewrap/) recipes inside the distro instead. Start `varlock proxy` in the same WSL environment (or confirm the Windows-side loopback address the distro can reach) so `HTTP_PROXY` still points at a reachable proxy.
