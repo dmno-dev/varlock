@@ -96,7 +96,7 @@ For recipes that pass env into an external sandbox (rather than `proxy run --san
 varlock proxy start
 ```
 
-By default this binds a random loopback port and writes the CA cert to a temp dir; recipes that source `eval "$(varlock proxy env)"` after startup pick both up automatically. When a tool's config file has to name the proxy address or CA path before the proxy starts (Fence's `upstreamProxy`, MXC's `network.proxy`, or a container that needs the CA at a mountable path), pin them instead:
+By default this binds a random loopback port and writes the CA cert to a temp dir; recipes that source `eval "$(varlock proxy env)"` after startup pick both up automatically. When a tool's config file has to name the proxy address or CA path before the proxy starts (Fence's `upstreamProxy`, or a container that needs the CA at a mountable path), pin them instead:
 
 ```bash
 varlock proxy start --port 54321 --cert-dir ./.varlock-proxy
